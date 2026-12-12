@@ -40,7 +40,7 @@ const STATE_FILE = path.join(DATA, 'state.json');
 const CACHE_FILE = path.join(DATA, 'cache.json');
 
 // ---------- état (épingles, profil, préférences) ----------
-const defaultState = { pins: [], profile: 'equilibre', lastCwd: '', permissionMode: 'auto', showArchived: false, titles: {}, unpins: [], docDirs: {} };
+const defaultState = { pins: [], profile: 'equilibre', lastCwd: '', permissionMode: 'auto', showArchived: false, titles: {}, unpins: [], docDirs: {}, customRoutes: {} };
 let state = { ...defaultState, ...readJSON(STATE_FILE, {}) };
 function saveState() { fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2)); }
 

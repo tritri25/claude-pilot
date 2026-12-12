@@ -37,6 +37,12 @@ const ROUTES = {
   equilibre: { petit: ['haiku', 'low', 'off'], question: ['haiku', 'medium', 'off'], contenu: ['sonnet', 'medium', 'off'], bug: ['opus', 'medium', 'léger'], feature: ['opus', 'high', 'léger'], analyse: ['opus', 'medium', 'léger'], debug: ['opus', 'high', 'on'], archi: ['opus', 'high', 'on'] },
   qualite: { petit: ['sonnet', 'low', 'off'], question: ['sonnet', 'medium', 'off'], contenu: ['sonnet', 'high', 'léger'], bug: ['opus', 'medium', 'on'], feature: ['opus', 'high', 'on'], analyse: ['opus', 'high', 'on'], debug: ['opus', 'xhigh', 'on'], archi: ['opus', 'xhigh', 'on'] },
 };
+// Modèle et effort réellement utilisés : ce que tu as choisi dans Réglages, sinon la valeur d'origine du profil
+function route(profile, task) {
+  const [m, e, th] = ROUTES[profile][task];
+  const c = S.state.customRoutes?.[profile]?.[task];
+  return [c?.[0] || m, c?.[1] || e, th, !!c];
+}
 const WHY = {
   petit: 'Tâche évidente : un modèle rapide suffit, inutile de le faire réfléchir.',
   question: 'Une réponse courte, pas de code à écrire : léger et rapide.',
@@ -300,7 +306,7 @@ function newSession(cwd) {
 function recoFor(text) {
   const task = S.composer.task || detectTask(text);
   if (!task) return null;
-  const [model, effort, think] = ROUTES[S.state.profile][task];
+  const [model, effort, think] = route(S.state.profile, task);
   return { task, model, effort, think, auto: !S.composer.task };
 }
 function folderSelectHTML(current) {
@@ -621,6 +627,11 @@ function renderHomeData() {
     </div>`;
   }).join('') || '<div class="note" style="padding:0 18px">Lecture de ton historique…</div>';
 }
+async function saveRoutes(all) {
+  S.state.customRoutes = all;
+  try { await api('/api/state', { customRoutes: all }); toast('Réglage enregistré'); } catch (e) { toast(e.message); }
+  renderLibrary();
+}
 function setProfile(p) {
   S.state.profile = p; api('/api/state', { profile: p });
   S.composer.scope = p !== 'qualite';
@@ -691,9 +702,12 @@ async function renderLibrary() {
     <div class="page-head"><h1>Réglages</h1></div>
     <div class="card">
       <div class="card-head"><h2>Profil</h2><div class="seg" id="profileSeg">${PROFILES.map(x => `<button data-profile="${x.id}" class="${p === x.id ? 'on' : ''}">${x.label}</button>`).join('')}</div></div>
-      <p class="note">Le profil décide quel modèle et quel effort sont utilisés selon le type de tâche :</p>
+      <p class="note">Choisis le modèle et l’effort utilisés pour chaque type de tâche. Tes choix sont gardés pour ce profil.${S.state.customRoutes?.[p] && Object.keys(S.state.customRoutes[p]).length ? ` <button class="link-btn" id="resetRoutes" style="padding:0">Rétablir les réglages d’origine</button>` : ''}</p>
       <table class="data router"><thead><tr><th>Tâche</th><th>Modèle</th><th>Effort</th><th>Commande Terminal</th></tr></thead><tbody>
-      ${TASKS.map(t => { const [m, e] = ROUTES[p][t.id]; const cmd = `claude --model ${m} --effort ${e}`; return `<tr><td>${esc(t.label)}<div class="hint">${esc(t.hint)}</div></td><td>${MODEL_NAMES[m]}</td><td>${EFFORTS[e]}</td><td><code>${cmd}</code> <button class="icon-btn" data-copy="${cmd}" title="Copier">${ic('check')}</button></td></tr>`; }).join('')}
+      ${TASKS.map(t => { const [m, e, , custom] = route(p, t.id); const cmd = `claude --model ${m} --effort ${e}`; return `<tr><td>${esc(t.label)}${custom ? ' <span class="chip accent">modifié</span>' : ''}<div class="hint">${esc(t.hint)}</div></td>
+        <td><select class="route-sel" data-route="${t.id}" data-part="0">${Object.entries(MODEL_NAMES).map(([k, v]) => `<option value="${k}"${k === m ? ' selected' : ''}>${v}</option>`).join('')}</select></td>
+        <td><select class="route-sel" data-route="${t.id}" data-part="1">${Object.entries(EFFORTS).map(([k, v]) => `<option value="${k}"${k === e ? ' selected' : ''}>${v}</option>`).join('')}</select></td>
+        <td><code>${cmd}</code> <button class="icon-btn" data-copy="${cmd}" title="Copier">${ic('check')}</button></td></tr>`; }).join('')}
       </tbody></table>
     </div>
     <div class="card">
@@ -725,6 +739,14 @@ async function renderLibrary() {
     </div>
   </div>`;
   $$('#profileSeg button', el).forEach(b => b.onclick = () => setProfile(b.dataset.profile));
+  $$('.route-sel', el).forEach(sel => sel.onchange = () => {
+    const task = sel.dataset.route, [m0, e0] = ROUTES[p][task];
+    const cur = route(p, task); cur[+sel.dataset.part] = sel.value;
+    const all = { ...(S.state.customRoutes || {}) }; all[p] = { ...(all[p] || {}) };
+    if (cur[0] === m0 && cur[1] === e0) delete all[p][task]; else all[p][task] = [cur[0], cur[1]];
+    saveRoutes(all);
+  });
+  const rr = $('#resetRoutes', el); if (rr) rr.onclick = () => { const all = { ...(S.state.customRoutes || {}) }; delete all[p]; saveRoutes(all); };
   $('#quitBtn', el).onclick = async () => { await api('/api/quit', {}).catch(() => {}); document.body.innerHTML = '<div class="empty"><div class="big">Claude Pilot est arrêté</div>Tu peux fermer cet onglet.</div>'; };
   $('#showArchived', el).onchange = async e => { S.state.showArchived = e.target.checked; await api('/api/state', { showArchived: e.target.checked }); loadSessions(); };
   try {
@@ -948,7 +970,7 @@ function renderInfo() {
   const arrow = `<span class="flow-arrow">${ic('arrow')}</span>`;
   const node = (n, icon, title, text, cls = '') => `<div class="node ${cls}"><span class="node-ic">${n ? `<b>${n}</b>` : ic(icon)}</span><div class="node-t">${title}</div><div class="node-x">${text}</div></div>`;
   const sec = (n, title, sub, body) => `<div class="card info-sec"><div class="info-head"><span class="info-n">${n}</span><div><h2>${title}</h2><p class="note" style="margin:4px 0 0">${sub}</p></div></div>${body}</div>`;
-  const [rm, re] = ROUTES[S.state.profile].bug;
+  const [rm, re] = route(S.state.profile, 'bug');
   el.innerHTML = `<div class="page">
     <div class="page-head"><h1>Comment ça marche</h1></div>
     <div class="card hero-info">
