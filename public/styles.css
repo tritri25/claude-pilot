@@ -385,7 +385,7 @@ a.group-t:hover { color: var(--accent-dark); }
 .conv.is-working { background: #FFF7ED; }
 .conv.is-working .conv-title { color: #C2410C; font-weight: 600; }
 .conv.is-working .conv-meta { color: #EA580C; }
-.conv.is-done { background: #F0FDF4; box-shadow: inset 3px 0 0 #22C55E; }
+.conv.is-done { background: #F0FDF4; }
 .conv.is-done .conv-title { color: #15803D; font-weight: 600; }
 .conv.is-done .conv-meta { color: #16A34A; }
 .st-ic { width: 16px; height: 16px; flex: none; display: inline-flex; align-items: center; justify-content: center; }
