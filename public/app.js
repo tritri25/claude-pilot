@@ -1,0 +1,863 @@
+/* Claude Pilot — interface */
+'use strict';
+
+const T = window.PILOT_TOKEN;
+const $ = (sel, el = document) => el.querySelector(sel);
+const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
+
+async function api(path, body) {
+  const r = await fetch(path, {
+    method: body ? 'POST' : 'GET',
+    headers: { 'x-pilot-token': T, 'content-type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || 'Erreur ' + r.status);
+  return j;
+}
+
+// ================== Routeur : tâche × profil → modèle / effort / thinking ==================
+const TASKS = [
+  { id: 'petit', label: 'Petite modif', hint: 'renommer, couleur, texte, typo' },
+  { id: 'question', label: 'Question / résumé', hint: 'question simple, résumé, explication' },
+  { id: 'contenu', label: 'Contenu', hint: 'post, mail, script, copywriting' },
+  { id: 'bug', label: 'Corriger un bug', hint: 'bug classique, erreur identifiée' },
+  { id: 'feature', label: 'Fonctionnalité', hint: 'nouvelle fonctionnalité, écran, script' },
+  { id: 'analyse', label: 'Analyser un projet', hint: 'audit, comprendre un code' },
+  { id: 'debug', label: 'Bug difficile', hint: 'problème introuvable, comportement bizarre' },
+  { id: 'archi', label: 'Architecture', hint: 'refonte, structure, gros choix techniques' },
+];
+const ROUTES = {
+  economie: { petit: ['haiku', 'low', 'off'], question: ['haiku', 'low', 'off'], contenu: ['haiku', 'medium', 'off'], bug: ['sonnet', 'low', 'off'], feature: ['sonnet', 'medium', 'léger'], analyse: ['sonnet', 'low', 'off'], debug: ['sonnet', 'high', 'on'], archi: ['opus', 'medium', 'on'] },
+  equilibre: { petit: ['haiku', 'low', 'off'], question: ['haiku', 'medium', 'off'], contenu: ['sonnet', 'medium', 'off'], bug: ['sonnet', 'medium', 'léger'], feature: ['sonnet', 'high', 'léger'], analyse: ['sonnet', 'medium', 'léger'], debug: ['opus', 'high', 'on'], archi: ['opus', 'high', 'on'] },
+  qualite: { petit: ['sonnet', 'low', 'off'], question: ['sonnet', 'medium', 'off'], contenu: ['sonnet', 'high', 'léger'], bug: ['opus', 'medium', 'on'], feature: ['opus', 'high', 'on'], analyse: ['opus', 'high', 'on'], debug: ['opus', 'xhigh', 'on'], archi: ['opus', 'xhigh', 'on'] },
+};
+const WHY = {
+  petit: 'Tâche évidente : un modèle rapide suffit, inutile de le faire réfléchir.',
+  question: 'Une réponse courte, pas de code à écrire : léger et rapide.',
+  contenu: "De l'écriture : Sonnet écrit très bien sans la facture d'Opus.",
+  bug: 'Bug classique : Sonnet le trouve, effort moyen pour vérifier sa correction.',
+  feature: 'Développement du quotidien : Sonnet couvre ça très bien.',
+  analyse: "Analyse : cadre bien le périmètre pour qu'il ne lise pas tout le projet.",
+  debug: 'Problème dur à diagnostiquer : ici le raisonnement poussé vaut son prix.',
+  archi: "Décisions structurantes : c'est exactement pour ça qu'Opus existe.",
+};
+const PROFILES = [
+  { id: 'economie', label: 'Économie max' },
+  { id: 'equilibre', label: 'Équilibré' },
+  { id: 'qualite', label: 'Qualité max' },
+];
+const MODEL_NAMES = { haiku: 'Haiku', sonnet: 'Sonnet', opus: 'Opus', 'claude-fable-5-2': 'Fable 5.2' };
+const EFFORTS = { low: 'Faible', medium: 'Moyen', high: 'Élevé', xhigh: 'Très élevé', max: 'Max' };
+const THINK = { off: 'Thinking minimal', 'léger': 'Thinking léger', on: 'Thinking poussé' };
+const PERMS = [
+  ['auto', 'Auto (Claude décide)'],
+  ['acceptEdits', 'Accepter les modifs'],
+  ['plan', 'Plan (lecture seule)'],
+  ['bypassPermissions', 'Tout autoriser'],
+];
+const SCOPE_TEXT = "\n\nPérimètre : travaille uniquement sur les fichiers nécessaires à cette tâche. N'explore pas le reste du projet sans raison et propose la modification la plus courte possible.";
+
+function detectTask(text) {
+  const t = (text || '').toLowerCase();
+  if (!t.trim()) return null;
+  if (/archi|refacto|refonte|restructur|migr(er|ation)|toute l'app/.test(t)) return 'archi';
+  if (/(comprends pas|aucune idée|bizarre|introuvable|toujours pas|depuis des heures|intermittent)/.test(t)) return 'debug';
+  if (/bug|erreur|error|crash|marche pas|fonctionne pas|cass|corrige|fix|plante/.test(t)) return 'bug';
+  if (/renomm|couleur|typo|faute|remplace|change (le|la|les) (texte|titre|mot)|padding|marge|police/.test(t)) return 'petit';
+  if (/analys|audit|passe en revue|review|explique(-moi)? (le|ce) (code|projet)/.test(t)) return 'analyse';
+  if (/ajoute|crée|créer|construis|développe|implémente|fonctionnalit|nouvel écran|dashboard|script/.test(t)) return 'feature';
+  if (/écris|rédige|post|caption|mail|e-mail|newsletter|accroche|hook|copy|texte de vente/.test(t)) return 'contenu';
+  if (/résume|c'est quoi|qu'est-ce|comment |pourquoi|explique/.test(t)) return 'question';
+  return t.length > 400 ? 'feature' : 'question';
+}
+
+// ================== État ==================
+const S = {
+  sessions: [], state: { pins: [], profile: 'equilibre', lastCwd: '', permissionMode: 'auto' },
+  quota: null, scan: {}, recentFolders: [],
+  view: 'home', current: null, draftCwd: null,
+  search: '', openFolders: new Set(), sort: { key: 'lastActivity', dir: -1 },
+  messages: new Map(), live: new Map(), // sessionId|'draft' -> live run
+  composer: { task: null, model: '', effort: '', scope: true, open: false },
+  openSteps: new Set(), showFolders: false,
+};
+
+// ================== Formats ==================
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const usd = new Intl.NumberFormat('fr-FR', { style: 'currency', currency: 'USD', maximumFractionDigits: 2 });
+const fmtCost = v => v == null ? '—' : usd.format(v);
+function fmtK(n) { if (!n) return '0'; if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e7 ? 0 : 1).replace('.', ',') + ' M'; if (n >= 1e3) return Math.round(n / 1e3) + ' k'; return String(n); }
+function ago(ms) {
+  if (!ms) return '';
+  const d = Date.now() - ms, m = 60e3, h = 60 * m, day = 24 * h;
+  if (d < m) return "à l'instant";
+  if (d < h) return `il y a ${Math.floor(d / m)} min`;
+  if (d < day) return `il y a ${Math.floor(d / h)} h`;
+  if (d < 2 * day) return 'hier';
+  if (d < 7 * day) return `il y a ${Math.floor(d / day)} j`;
+  return new Date(ms).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' });
+}
+function shortModel(m) {
+  if (!m) return '';
+  const k = Object.keys(MODEL_NAMES).find(k => m.includes(k));
+  if (k) return MODEL_NAMES[k] + (m.match(/(\d+)-(\d+)$/) && k !== 'claude-fable-5-2' ? ' ' + m.match(/(\d+)-(\d+)$/).slice(1).join('.') : '');
+  return m.replace('claude-', '');
+}
+function modelColor(m) { m = m || ''; return m.includes('opus') ? 'violet' : m.includes('sonnet') ? 'blue' : m.includes('haiku') ? 'green' : m.includes('fable') ? 'orange' : ''; }
+function ctxLevel(ctx) { return ctx >= 200e3 ? 'bad' : ctx >= 80e3 ? 'warn' : 'ok'; }
+function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.remove('hidden'); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.add('hidden'), 2600); }
+async function copy(text) { await navigator.clipboard.writeText(text); toast('Copié ✓'); }
+
+// Markdown minimal et sûr (on échappe d'abord)
+function md(src) {
+  const blocks = [];
+  let s = String(src || '').replace(/```(\w*)\n?([\s\S]*?)```/g, (_, l, code) => { blocks.push(code.replace(/\n$/, '')); return `\u0000${blocks.length - 1}\u0000`; });
+  s = esc(s);
+  const inline = x => x
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+    .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<i>$2</i>')
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, '<code>$1</code>');
+  const out = []; let list = null; let table = null;
+  const flushList = () => { if (list) { out.push(`<${list.t}>${list.items.map(i => `<li>${inline(i)}</li>`).join('')}</${list.t}>`); list = null; } };
+  const flushTable = () => { if (table) { out.push('<table>' + table.map((r, i) => '<tr>' + r.map(c => i === 0 ? `<th>${inline(c)}</th>` : `<td>${inline(c)}</td>`).join('') + '</tr>').join('') + '</table>'); table = null; } };
+  for (const line of s.split('\n')) {
+    let m;
+    if (/^\s*\|.*\|\s*$/.test(line)) {
+      flushList();
+      if (/^\s*\|[\s:|-]+\|\s*$/.test(line)) continue;
+      (table = table || []).push(line.trim().slice(1, -1).split('|').map(c => c.trim()));
+      continue;
+    } else flushTable();
+    if ((m = line.match(/^\s*[-*•]\s+(.*)/))) { if (!list || list.t !== 'ul') { flushList(); list = { t: 'ul', items: [] }; } list.items.push(m[1]); continue; }
+    if ((m = line.match(/^\s*\d+[.)]\s+(.*)/))) { if (!list || list.t !== 'ol') { flushList(); list = { t: 'ol', items: [] }; } list.items.push(m[1]); continue; }
+    flushList();
+    if ((m = line.match(/^(#{1,4})\s+(.*)/))) { out.push(`<h3>${inline(m[2])}</h3>`); continue; }
+    if (/^\u0000\d+\u0000$/.test(line.trim())) { out.push(line.trim()); continue; }
+    if (line.trim() === '') { out.push(''); continue; }
+    out.push(`<p>${inline(line)}</p>`);
+  }
+  flushList(); flushTable();
+  return out.join('\n').replace(/\u0000(\d+)\u0000/g, (_, i) => `<pre><code>${esc(blocks[i])}</code></pre>`);
+}
+
+// ================== Données ==================
+async function loadSessions() {
+  try {
+    const j = await api('/api/sessions');
+    S.sessions = j.sessions; S.scan = j.scan; S.recentFolders = j.recentFolders || []; S.quota = j.quota;
+    renderSide(); renderQuota();
+    if (S.view === 'home') renderHomeData();
+    if (S.view === 'session') renderSessionHead();
+  } catch (e) { $('#scanInfo').textContent = '⚠️ ' + e.message; }
+}
+const byId = id => S.sessions.find(s => s.id === id);
+
+function knownFolders() {
+  const map = new Map();
+  for (const s of S.sessions) if (!s.scratch && s.cwd) {
+    const f = map.get(s.cwd) || { cwd: s.cwd, name: s.folder, last: 0, n: 0 };
+    f.n++; f.last = Math.max(f.last, s.lastActivity); map.set(s.cwd, f);
+  }
+  for (const p of S.recentFolders) if (!map.has(p)) map.set(p, { cwd: p, name: p.split('/').pop(), last: 0, n: 0 });
+  if (S.state.lastCwd && !map.has(S.state.lastCwd)) map.set(S.state.lastCwd, { cwd: S.state.lastCwd, name: S.state.lastCwd.split('/').pop(), last: Date.now(), n: 0 });
+  return [...map.values()].sort((a, b) => b.last - a.last);
+}
+
+// ================== Pilo, la mascotte (lunettes d'aviateur) ==================
+const PILO = `<svg class="pilo" viewBox="0 0 64 64" aria-hidden="true">
+  <rect x="10" y="16" width="44" height="42" rx="19" fill="#7C3AED"/>
+  <path d="M12 27h40" stroke="#18181B" stroke-width="4"/>
+  <circle cx="24" cy="24" r="7" fill="#EDE9FE" stroke="#18181B" stroke-width="3"/>
+  <circle cx="40" cy="24" r="7" fill="#EDE9FE" stroke="#18181B" stroke-width="3"/>
+  <circle cx="21.5" cy="21.5" r="1.8" fill="#fff"/><circle cx="37.5" cy="21.5" r="1.8" fill="#fff"/>
+  <circle class="eye" cx="25" cy="40" r="3" fill="#18181B"/><circle class="eye" cx="39" cy="40" r="3" fill="#18181B"/>
+  <circle cx="18.5" cy="46" r="3" fill="#A78BFA"/><circle cx="45.5" cy="46" r="3" fill="#A78BFA"/>
+  <path d="M28 47q4 3.2 8 0" fill="none" stroke="#18181B" stroke-width="2.5" stroke-linecap="round"/>
+</svg>`;
+
+// ================== Icônes (trait fin) ==================
+const ICONS = {
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/>',
+  home: '<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
+  chart: '<path d="M4 20V11M10 20V5M16 20v-6M21 20H3"/>',
+  sliders: '<path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>',
+  star: '<path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1 6.2L12 17.3 6.5 20.2l1-6.2L3 9.6l6.2-.9z"/>',
+  chev: '<path d="m9 6 6 6-6 6"/>',
+  arrow: '<path d="M5 12h14M13 6l6 6-6 6"/>',
+  check: '<path d="m5 12.5 4.5 4.5L19 7"/>',
+  folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  chat: '<path d="M4 5h16v11H9l-5 4z"/>',
+  terminal: '<path d="m5 8 4 4-4 4M12 16h7"/><rect x="2" y="3" width="20" height="18" rx="3"/>',
+  stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
+  pencil: '<path d="M4 20h4L19 9l-4-4L4 16z"/>',
+  tune: '<path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/><circle cx="12" cy="12" r="3"/>',
+};
+const ic = (n, cls = '') => `<svg class="ic ${cls}" viewBox="0 0 24 24">${ICONS[n] || ''}</svg>`;
+function hydrateIcons(root = document) { $$('[data-ic]', root).forEach(el => { el.outerHTML = ic(el.dataset.ic); }); }
+
+// Épinglées : d'abord dans l'ordre où tu les as épinglées ici, puis celles étoilées dans l'app Claude
+function pinnedSessions() {
+  const order = new Map(S.state.pins.map((id, i) => [id, i]));
+  return S.sessions.filter(s => s.pinned).sort((a, b) => (order.get(a.id) ?? 1e9) - (order.get(b.id) ?? 1e9) || b.lastActivity - a.lastActivity);
+}
+
+// ================== Barre latérale ==================
+function matches(s) {
+  if (!S.search) return true;
+  const q = S.search.toLowerCase();
+  return (s.title + ' ' + s.folder + ' ' + s.lastPrompt).toLowerCase().includes(q);
+}
+function isRunning(s) { return s.running || S.live.get(s.id)?.running; }
+function convHTML(s) {
+  const active = S.view === 'session' && S.current === s.id ? ' active' : '';
+  return `<div class="conv${active}" data-open="${s.id}">
+    <div class="conv-title">${isRunning(s) ? '<span class="dot-run"></span>' : ''}<span style="overflow:hidden;text-overflow:ellipsis">${esc(s.title)}</span></div>
+    <div class="conv-meta">${esc(s.folder)} · ${ago(s.lastActivity)}</div>
+    <span class="conv-actions"><button class="icon-btn" data-rename="${s.id}" title="Renommer">${ic('pencil')}</button><button class="icon-btn pin-btn${s.pinned ? ' on' : ''}" data-pin="${s.id}" title="${s.pinned ? 'Désépingler' : 'Épingler'}">${ic('star')}</button></span>
+  </div>`;
+}
+function renderSide() {
+  if ($('#sideList .rename-input')) return; // ne pas casser un renommage en cours
+  const list = S.sessions.filter(matches);
+  const pinned = pinnedSessions().filter(matches);
+  const recent = list.filter(s => !s.pinned).slice(0, S.search ? 40 : 10);
+  let h = '';
+  if (pinned.length) h += `<div class="side-label">Épinglées</div>${pinned.map(convHTML).join('')}`;
+  h += `<div class="side-label">${S.search ? 'Résultats' : 'Récentes'}</div>${recent.map(convHTML).join('') || '<div class="conv-meta" style="padding:6px 12px">Aucune conversation</div>'}`;
+  const folders = new Map();
+  for (const s of list) { const k = s.scratch ? '__scratch' : s.cwd; if (!folders.has(k)) folders.set(k, { name: s.scratch ? 'Sans dossier' : s.folder, cwd: s.cwd, items: [] }); folders.get(k).items.push(s); }
+  h += `<div class="side-label click" data-togglefolders>Par dossier ${ic('chev', S.showFolders ? 'rot' : '')}</div>`;
+  if (S.showFolders || S.search) for (const [k, f] of folders) {
+    const open = S.openFolders.has(k);
+    h += `<button class="folder-row${open ? ' open' : ''}" data-folder="${esc(k)}">${ic('chev', 'chev')}<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(f.name)}</span><span class="n">${f.items.length}</span></button>`;
+    if (open) h += `<div class="folder-children">${k !== '__scratch' ? `<button class="link-btn" data-newin="${esc(f.cwd)}">+ Nouvelle session ici</button>` : ''}${f.items.map(convHTML).join('')}</div>`;
+  }
+  $('#sideList').innerHTML = h;
+  const sc = S.scan;
+  $('#scanInfo').textContent = sc.running && sc.total > 5 ? `Lecture de l'historique… ${sc.done}/${sc.total}` : '';
+}
+
+// ================== Limites (mesurées par l'app Claude) ==================
+function quotaPill() {
+  const q = S.quota; if (!q) return '';
+  const cls = v => v >= 80 ? 'bad' : v >= 50 ? 'warn' : '';
+  return `<div class="pill" title="Relevé par l'app Claude ${ago(q.t)}">Limite 5 h <b class="${cls(q.fiveHour)}">${q.fiveHour} %</b><span class="sep"></span>Semaine <b class="${cls(q.week)}">${q.week} %</b></div>`;
+}
+function renderQuota() { $$('[data-quota]').forEach(el => { el.innerHTML = quotaPill(); }); }
+
+// ================== Navigation ==================
+function show(view) {
+  S.view = view;
+  for (const v of ['home', 'session', 'track', 'library', 'info']) $('#view-' + v).classList.toggle('hidden', v !== view);
+  // un seul composer dans la page à la fois (les #prompt sont uniques)
+  if (view !== 'home') $('#view-home').innerHTML = '';
+  if (view !== 'session') $('#view-session').innerHTML = '';
+  $$('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === view));
+  if (view === 'home') { S.current = null; renderHome(); }
+  if (view === 'track') renderTrack();
+  if (view === 'library') renderLibrary();
+  if (view === 'info') renderInfo();
+  renderSide();
+}
+async function openSession(id) {
+  S.current = id; S.draftCwd = null; S.composer.open = false;
+  const old = S.live.get(id); if (old && !old.running) S.live.delete(id);
+  show('session');
+  renderSessionView();
+  if (!S.live.get(id)?.running) {
+    try { const j = await api(`/api/session/${id}/messages`); S.messages.set(id, j.messages); } catch (e) { toast(e.message); }
+    if (S.current === id) renderMsgs(true);
+  }
+}
+function newSession(cwd) {
+  S.current = null; S.composer.open = false;
+  S.draftCwd = cwd || S.state.lastCwd || knownFolders()[0]?.cwd || '';
+  show('session');
+  renderSessionView();
+  setTimeout(() => $('#prompt')?.focus(), 30);
+}
+
+// ================== Composer (accueil + session) ==================
+function recoFor(text) {
+  const task = S.composer.task || detectTask(text);
+  if (!task) return null;
+  const [model, effort, think] = ROUTES[S.state.profile][task];
+  return { task, model, effort, think, auto: !S.composer.task };
+}
+function folderSelectHTML(current) {
+  const opts = knownFolders().map(f => `<option value="${esc(f.cwd)}"${f.cwd === current ? ' selected' : ''}>${esc(f.name)}</option>`).join('');
+  return `<label class="sel folder-pick" title="Dossier de travail">${ic('folder')}<select id="cwdSel">${current ? '' : '<option value="">Choisir un dossier…</option>'}${opts}<option value="__pick">Autre dossier…</option></select></label>`;
+}
+function composerHTML({ withFolder, placeholder, sendLabel }) {
+  const c = S.composer;
+  return `<div class="composer" id="composer">
+    <textarea id="prompt" placeholder="${esc(placeholder)}"></textarea>
+    <div class="bar">
+      ${withFolder ? folderSelectHTML(S.draftCwd) : ''}
+      <button class="cfg-btn${c.open ? ' open' : ''}" id="cfgBtn" title="Modèle, effort et permissions">${ic('tune')}<span id="cfgLabel"></span></button>
+      <span class="grow"></span>
+      <button class="btn btn-dark btn-sm hidden" id="stopBtn">${ic('stop')} Stop</button>
+      <button class="btn btn-primary" id="sendBtn">${esc(sendLabel)} ${ic('arrow')}</button>
+    </div>
+    <div class="opts${c.open ? '' : ' hidden'}" id="opts">
+      <div class="row">
+        <label class="sel">Tâche <select id="taskSel"><option value="">Détection auto</option>${TASKS.map(t => `<option value="${t.id}"${c.task === t.id ? ' selected' : ''}>${esc(t.label)}</option>`).join('')}</select></label>
+        <label class="sel">Modèle <select id="modelSel"><option value="">Auto</option>${Object.entries(MODEL_NAMES).map(([k, v]) => `<option value="${k}"${c.model === k ? ' selected' : ''}>${v}</option>`).join('')}</select></label>
+        <label class="sel">Effort <select id="effortSel"><option value="">Auto</option>${Object.entries(EFFORTS).map(([k, v]) => `<option value="${k}"${c.effort === k ? ' selected' : ''}>${v}</option>`).join('')}</select></label>
+        <label class="sel">Permissions <select id="permSel">${PERMS.map(([k, v]) => `<option value="${k}"${S.state.permissionMode === k ? ' selected' : ''}>${v}</option>`).join('')}</select></label>
+        <label class="check" title="Ajoute une consigne pour qu'il n'explore pas tout le projet"><input type="checkbox" id="scopeChk"${c.scope ? ' checked' : ''}> Cadrer la demande</label>
+      </div>
+      <div class="why" id="why"></div>
+    </div>
+  </div>
+  <div class="warn-line hidden" id="warnLine" style="margin-top:10px"></div>`;
+}
+function updateReco() {
+  const lab = $('#cfgLabel'); if (!lab) return;
+  const text = $('#prompt')?.value || '';
+  const r = recoFor(text);
+  const m = S.composer.model || r?.model, e = S.composer.effort || r?.effort;
+  const manual = S.composer.model || S.composer.effort || S.composer.task;
+  lab.innerHTML = m ? `${MODEL_NAMES[m]} · effort ${EFFORTS[e].toLowerCase()} <small>${manual ? 'manuel' : 'auto'}</small>` : 'Auto <small>selon ta demande</small>';
+  const why = $('#why');
+  if (why) why.innerHTML = r ? `<b>${esc(TASKS.find(t => t.id === r.task).label)}</b> : ${WHY[r.task]}` : 'Décris ta tâche : le modèle et l’effort sont choisis selon ton profil (' + esc(PROFILES.find(p => p.id === S.state.profile).label) + ').';
+  const sess = S.current && byId(S.current);
+  const wl = $('#warnLine');
+  if (wl) {
+    const warn = sess && m && sess.ctx > 50e3 && sess.model && !sess.model.includes(m);
+    wl.classList.toggle('hidden', !warn);
+    if (warn) wl.innerHTML = `Cette session tourne sur <b>${esc(shortModel(sess.model))}</b> avec ${fmtK(sess.ctx)} tokens de contexte : changer de modèle ici recharge tout. Pour une petite tâche, une nouvelle session coûte moins.`;
+  }
+}
+function bindComposer(root) {
+  const ta = $('#prompt', root);
+  ta.addEventListener('input', () => { autoGrow(ta); updateReco(); });
+  ta.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
+  $('#cfgBtn', root).onclick = () => { S.composer.open = !S.composer.open; $('#opts', root).classList.toggle('hidden', !S.composer.open); $('#cfgBtn', root).classList.toggle('open', S.composer.open); };
+  $('#taskSel', root).onchange = e => { S.composer.task = e.target.value || null; updateReco(); };
+  $('#modelSel', root).onchange = e => { S.composer.model = e.target.value; updateReco(); };
+  $('#effortSel', root).onchange = e => { S.composer.effort = e.target.value; updateReco(); };
+  $('#permSel', root).onchange = e => { S.state.permissionMode = e.target.value; api('/api/state', { permissionMode: e.target.value }); };
+  $('#scopeChk', root).onchange = e => { S.composer.scope = e.target.checked; };
+  $('#sendBtn', root).onclick = () => send();
+  $('#stopBtn', root).onclick = stopRun;
+  bindFolderSelect(root);
+  updateReco();
+}
+function bindFolderSelect(root) {
+  const cs = $('#cwdSel', root); if (!cs) return;
+  cs.onchange = async e => {
+    if (e.target.value === '__pick') {
+      toast('Choisis le dossier dans la fenêtre qui s’ouvre…');
+      try { const j = await api('/api/pick-folder', {}); if (j.path) { S.draftCwd = j.path; S.state.lastCwd = j.path; api('/api/state', { lastCwd: j.path }); } } catch (err) { toast(err.message); }
+      $('.folder-pick', root).outerHTML = folderSelectHTML(S.draftCwd);
+      bindFolderSelect(root);
+    } else S.draftCwd = e.target.value;
+  };
+}
+function autoGrow(ta) { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 260) + 'px'; }
+
+// ================== Envoi / exécution ==================
+async function send(forcedPrompt) {
+  const ta = $('#prompt');
+  const text = forcedPrompt ?? ta?.value.trim();
+  if (!text) return;
+  const sess = S.current ? byId(S.current) : null;
+  const cwd = sess ? sess.cwd : S.draftCwd;
+  if (!cwd) { toast("Choisis d'abord un dossier"); return; }
+  if (S.current && S.live.get(S.current)?.running) { toast('Claude travaille encore sur cette session'); return; }
+  const r = forcedPrompt ? null : recoFor(text);
+  const model = S.composer.model || r?.model || '';
+  const effort = S.composer.effort || r?.effort || '';
+  const isSlash = text.startsWith('/');
+  const prompt = !isSlash && S.composer.scope ? text + SCOPE_TEXT : text;
+  if (ta && !forcedPrompt) { ta.value = ''; autoGrow(ta); }
+  if (!S.current) { S.state.lastCwd = cwd; api('/api/state', { lastCwd: cwd }); }
+  const key = S.current || 'draft';
+  const live = { running: true, thinking: true, items: [{ role: 'user', text }], runId: null, sessionId: S.current };
+  S.live.set(key, live);
+  if (S.view !== 'session') { S.draftCwd = cwd; show('session'); renderSessionView(); }
+  renderMsgs(true); renderComposerState();
+  try {
+    const j = await api('/api/run', { sessionId: S.current, cwd, prompt, model: isSlash ? '' : model, effort: isSlash ? '' : effort, permissionMode: S.state.permissionMode, name: S.current ? undefined : text.slice(0, 60) });
+    live.runId = j.runId;
+    follow(live, key);
+  } catch (e) {
+    live.running = false; live.items.push({ role: 'error', text: e.message }); renderMsgs(true); renderComposerState();
+  }
+}
+function follow(live, key) {
+  const es = new EventSource(`/api/run/${live.runId}/events?t=${T}`);
+  live.es = es;
+  let cur = null;
+  es.onmessage = ev => {
+    const e = JSON.parse(ev.data);
+    if (e.k === 'session') {
+      live.sessionId = e.sessionId;
+      if (key === 'draft') { S.live.delete('draft'); S.live.set(e.sessionId, live); key = e.sessionId; if (!S.current && S.view === 'session') { S.current = e.sessionId; S.messages.set(e.sessionId, []); } setTimeout(loadSessions, 800); }
+    } else if (e.k === 'thinking') { live.thinking = true; }
+    else if (e.k === 'textStart') { live.thinking = false; cur = { role: 'assistant', text: '', streaming: true }; live.items.push(cur); }
+    else if (e.k === 'delta') { live.thinking = false; if (!cur) { cur = { role: 'assistant', text: '', streaming: true }; live.items.push(cur); } cur.text += e.text; }
+    else if (e.k === 'text') { if (cur && cur.streaming) { cur.text = e.text; cur.streaming = false; cur = null; } else live.items.push({ role: 'assistant', text: e.text }); live.thinking = true; }
+    else if (e.k === 'tool') { live.thinking = false; cur = null; const { k, ...it } = e; live.items.push(it); }
+    else if (e.k === 'status') live.items.push({ role: 'marker', text: e.text });
+    else if (e.k === 'result') {
+      cur = null;
+      if (e.isError) live.items.push({ role: 'error', text: e.authError ? "Claude Code n'est pas connecté sur ce Mac (jeton expiré).\nOuvre un terminal, tape : claude   puis /login, et réessaie." : (e.text || 'Erreur') });
+      live.items.push({ role: 'result', text: `${(e.durationMs / 1000 || 0).toFixed(0)} s${e.cost != null ? ' · ' + fmtCost(e.cost) + ' (équiv. API)' : ''}` });
+    } else if (e.k === 'error') live.items.push({ role: 'error', text: e.text });
+    else if (e.k === 'end') { live.running = false; live.thinking = false; es.close(); setTimeout(loadSessions, 600); renderComposerState(); }
+    const showing = (S.current && S.current === live.sessionId) || (!S.current && key === 'draft');
+    if (showing && S.view === 'session') renderMsgs();
+  };
+  es.onerror = () => { if (!live.running) es.close(); };
+}
+async function stopRun() {
+  const live = S.live.get(S.current || 'draft');
+  if (live?.runId) await api(`/api/run/${live.runId}/stop`, {});
+}
+
+// ================== Étapes de travail ==================
+const base = p => String(p || '').split('/').filter(Boolean).pop() || p || '';
+function stepInfo(m) {
+  const n = m.name || '', s = m.summary || '';
+  if (m.todos) { const d = m.todos.filter(t => t.status === 'completed').length; return { verb: 'Met à jour son plan', obj: `${d}/${m.todos.length}` }; }
+  switch (n) {
+    case 'Read': return { verb: 'Lit', obj: base(s), det: s };
+    case 'Edit': case 'MultiEdit': case 'NotebookEdit': return { verb: 'Modifie', obj: base(s), det: s };
+    case 'Write': return { verb: 'Écrit', obj: base(s), det: s };
+    case 'Bash': return m.desc ? { verb: m.desc, det: s } : { verb: 'Lance une commande', det: s };
+    case 'Grep': case 'Glob': return { verb: 'Cherche', obj: s };
+    case 'WebFetch': { let h = s; try { h = new URL(s).host; } catch {} return { verb: 'Consulte', obj: h, det: s }; }
+    case 'WebSearch': return { verb: 'Recherche sur le web', obj: s };
+    case 'Task': case 'Agent': return { verb: 'Confie une partie à un assistant', det: s };
+    case 'Skill': return { verb: 'Utilise la compétence', obj: s };
+    case 'AskUserQuestion': return { verb: 'Pose une question' };
+    case 'ToolSearch': return { verb: 'Charge des outils' };
+  }
+  if (n.startsWith('mcp__')) { const parts = n.split('__'); return { verb: 'Utilise', obj: parts.slice(-1)[0].replace(/_/g, ' '), det: parts[1] }; }
+  return { verb: n, det: s };
+}
+function stepHTML(m, state) {
+  const i = stepInfo(m);
+  const dot = state === 'now' ? '<span class="dot now"><span class="spin"></span></span>' : `<span class="dot done">${ic('check')}</span>`;
+  return `<li class="step">${dot}<div class="step-txt"><div class="step-lab">${esc(i.verb)}${i.obj ? ' <b>' + esc(i.obj) + '</b>' : ''}</div>${i.det && i.det !== i.obj ? `<div class="step-det">${esc(i.det)}</div>` : ''}</div></li>`;
+}
+function stepsHTML(group, gkey, live, isLast) {
+  const current = isLast && live?.running && !live.thinking;
+  const open = S.openSteps.has(gkey) || (isLast && live?.running);
+  const lastInfo = stepInfo(group[group.length - 1]);
+  const lastLab = lastInfo.verb + (lastInfo.obj ? ' ' + lastInfo.obj : '');
+  const head = current
+    ? `<span class="spin dark"></span><span class="lab">En cours : ${esc(lastLab)}</span>`
+    : `<span class="dot done">${ic('check')}</span><span class="lab">${group.length} étape${group.length > 1 ? 's' : ''} <small>· ${esc(lastLab)}</small></span>`;
+  return `<div class="msg"><div class="steps${open ? ' open' : ''}" data-steps="${gkey}">
+    <button class="steps-head">${head}${ic('chev', 'chev')}</button>
+    <ol class="steps-list">${group.map((m, i) => stepHTML(m, current && i === group.length - 1 ? 'now' : 'done')).join('')}</ol>
+  </div></div>`;
+}
+
+// ================== Vue Session ==================
+function renderSessionView() {
+  const s = S.current ? byId(S.current) : null;
+  $('#view-session').innerHTML = `
+    <div class="s-head" id="sHead"></div>
+    <div id="ctxBar"></div>
+    <div class="msgs" id="msgs"></div>
+    <div class="plan-wrap" id="planBox"></div>
+    <div class="composer-wrap">${composerHTML({ withFolder: !s, placeholder: s ? 'Continue la conversation…' : 'Que veux-tu faire ?', sendLabel: 'Envoyer' })}</div>`;
+  renderSessionHead();
+  bindComposer($('#view-session'));
+  renderMsgs(true); renderComposerState();
+}
+function renderSessionHead() {
+  const s = S.current ? byId(S.current) : null;
+  const head = $('#sHead'); if (!head || $('.rename-input', head)) return;
+  if (!s) {
+    head.innerHTML = `<div class="txt"><div class="t">Nouvelle session</div><div class="s">Claude Code démarre dans le dossier choisi</div></div>`;
+    $('#ctxBar').innerHTML = ''; return;
+  }
+  const meta = [s.scratch ? 'Sans dossier' : s.folder, s.model && shortModel(s.model), `${s.prompts} message${s.prompts > 1 ? 's' : ''}`, s.cost != null && fmtCost(s.cost)].filter(Boolean).join(' · ');
+  head.innerHTML = `
+    <div class="txt"><div class="t">${esc(s.title)}</div><div class="s" title="${esc(s.cwd)}">${esc(meta)}</div></div>
+    <button class="icon-btn" data-rename="${s.id}" title="Renommer">${ic('pencil')}</button>
+    <button class="icon-btn${s.pinned ? ' on' : ''}" data-act="pin" title="${s.pinned ? 'Désépingler' : 'Épingler'}">${ic('star')}</button>
+    ${!s.scratch ? `<button class="btn btn-sm" data-act="finder">${ic('folder')} ${window.PILOT_OS === 'win' ? 'Explorateur' : window.PILOT_OS === 'mac' ? 'Finder' : 'Dossier'}</button>` : ''}
+    <button class="btn btn-sm" data-act="term">${ic('terminal')} Terminal</button>`;
+  head.querySelector('[data-act="pin"]').onclick = () => togglePin(s.id);
+  head.querySelector('[data-act="term"]').onclick = () => api('/api/open-terminal', { id: s.id, cwd: s.cwd }).then(() => toast('Session ouverte dans le Terminal'), e => toast(e.message));
+  const f = head.querySelector('[data-act="finder"]'); if (f) f.onclick = () => api('/api/reveal', { cwd: s.cwd });
+  const lvl = ctxLevel(s.ctx);
+  if (lvl === 'ok') { $('#ctxBar').innerHTML = ''; return; }
+  const msg = lvl === 'warn' ? `Contexte de ${fmtK(s.ctx)} tokens : chaque message renvoie tout l’historique.` : `Contexte lourd (${fmtK(s.ctx)} tokens) : chaque message coûte cher.`;
+  $('#ctxBar').innerHTML = `<div class="ctx-bar ${lvl}"><span class="grow">${msg}</span>
+    <button class="btn btn-sm btn-primary" data-act="compact">Compacter</button><button class="btn btn-sm" data-act="clear">Repartir à neuf</button></div>`;
+  $('#ctxBar [data-act="compact"]').onclick = () => send('/compact garde les décisions prises, les fichiers modifiés et ce qui reste à faire');
+  $('#ctxBar [data-act="clear"]').onclick = () => newSession(s.scratch ? '' : s.cwd);
+}
+function msgHTML(m) {
+  if (m.role === 'user') return `<div class="msg user"><div class="bubble">${esc(m.text)}</div></div>`;
+  if (m.role === 'assistant') return `<div class="msg assistant"><div class="bubble">${md(m.text)}</div></div>`;
+  if (m.role === 'marker') return `<div class="msg marker"><span>${esc(m.text)}</span></div>`;
+  if (m.role === 'error') return `<div class="msg error"><div class="bubble">${esc(m.text)}</div></div>`;
+  if (m.role === 'result') return `<div class="msg result">${esc(m.text)}</div>`;
+  return '';
+}
+function renderMsgs(forceBottom) {
+  const box = $('#msgs'); if (!box) return;
+  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 160;
+  const key = S.current || 'draft';
+  const hist = S.current ? (S.messages.get(S.current) || null) : [];
+  const live = S.live.get(key);
+  const items = [...(hist || []), ...(live ? live.items : [])];
+  renderPlan(live, items);
+  if (hist === null && !live) { box.innerHTML = `<div class="empty">Chargement de la conversation…</div>`; return; }
+  if (!items.length) { box.innerHTML = `<div class="empty">${PILO.replace('class="pilo"', 'class="pilo big-pilo"')}<div class="big">Nouvelle session</div>${S.draftCwd ? 'dans <b>' + esc(S.draftCwd.split('/').pop()) + '</b>. ' : ''}Décris ta tâche, le modèle et l’effort sont choisis pour toi.</div>`; return; }
+  const from = Math.max(0, items.length - 400);
+  let h = from ? `<div class="msg marker"><span>${from} éléments plus anciens masqués</span></div>` : '';
+  for (let i = from; i < items.length;) {
+    if (items[i].role === 'tool') {
+      const start = i; while (i < items.length && items[i].role === 'tool') i++;
+      h += stepsHTML(items.slice(start, i), `${key}:${start}`, live, i === items.length);
+    } else h += msgHTML(items[i++]);
+  }
+  const last = items[items.length - 1];
+  if (live?.running && (live.thinking || last.role !== 'tool') && !(last.role === 'assistant' && last.streaming)) h += `<div class="msg working">${PILO.replace('class="pilo"', 'class="pilo bob"')}Claude réfléchit…</div>`;
+  box.innerHTML = h;
+  if (forceBottom || nearBottom) box.scrollTop = box.scrollHeight;
+}
+// Plan de Claude (TodoWrite) : visible pendant et juste après un run
+function renderPlan(live, items) {
+  const box = $('#planBox'); if (!box) return;
+  const plan = live ? [...live.items].reverse().find(m => m.todos)?.todos : null;
+  if (!plan || !plan.length) { box.innerHTML = ''; return; }
+  const done = plan.filter(t => t.status === 'completed').length;
+  box.innerHTML = `<div class="plan"><div class="card"><div class="card-head"><h2>Plan de Claude</h2><span class="count">${done} / ${plan.length}</span></div>
+    <ol class="plan-list">${plan.map((t, i) => {
+      const st = t.status === 'completed' ? 'done' : t.status === 'in_progress' ? 'now' : 'todo';
+      const dot = st === 'done' ? `<span class="dot done">${ic('check')}</span>` : st === 'now' ? `<span class="dot now">${live.running ? '<span class="spin"></span>' : i + 1}</span>` : `<span class="dot">${i + 1}</span>`;
+      return `<li class="plan-item ${st}">${dot}${esc(st === 'now' && t.active ? t.active : t.text)}</li>`;
+    }).join('')}</ol></div></div>`;
+}
+function renderComposerState() {
+  const live = S.live.get(S.current || 'draft');
+  const running = !!live?.running;
+  $('#stopBtn')?.classList.toggle('hidden', !running);
+  const sb = $('#sendBtn'); if (sb) sb.disabled = running;
+  renderSide();
+}
+
+async function togglePin(id) {
+  const s = byId(id); const pinned = !s?.pinned;
+  const j = await api('/api/pin', { id, pinned });
+  S.state.pins = j.pins; if (s) s.pinned = pinned;
+  renderSide(); if (S.view === 'session') renderSessionHead(); if (S.view === 'home') renderHomeData();
+  toast(pinned ? 'Épinglée' : 'Désépinglée');
+}
+
+// ================== Accueil ==================
+function renderHome() {
+  const el = $('#view-home');
+  S.draftCwd = S.draftCwd || S.state.lastCwd || knownFolders()[0]?.cwd || '';
+  const name = (window.PILOT_USER || '').replace('__USER__', '');
+  el.innerHTML = `<div class="page">
+    <div class="page-head"><h1>Bonjour${name ? ' ' + esc(name) : ''}.</h1><div data-quota>${quotaPill()}</div></div>
+    <div class="card" id="homeComposer">
+      <div class="card-head"><h2>Nouvelle tâche</h2></div>
+      ${composerHTML({ withFolder: true, placeholder: 'Décris ce que tu veux faire…', sendLabel: 'Lancer' })}
+    </div>
+    <div class="card flush">
+      <div class="card-head"><h2>Reprendre une conversation</h2><span class="count" id="homeCount"></span></div>
+      <div class="rows" id="homeRecent"></div>
+    </div>
+  </div>`;
+  bindComposer($('#homeComposer'));
+  renderHomeData();
+}
+function renderHomeData() {
+  if (!$('#homeRecent')) return;
+  renderQuota();
+  const recent = [...pinnedSessions(), ...S.sessions.filter(s => !s.pinned)].slice(0, 8);
+  $('#homeCount').textContent = S.sessions.length ? `${S.sessions.length} au total` : '';
+  $('#homeRecent').innerHTML = recent.map(s => {
+    return `<div class="row-item" data-open="${s.id}">
+      <span class="circle${isRunning(s) ? ' run' : ''}">${isRunning(s) ? '<span class="spin"></span>' : s.pinned ? ic('star') : ic('chat')}</span>
+      <div class="txt"><div class="t">${esc(s.title)}</div><div class="s">${esc(s.scratch ? 'Sans dossier' : s.folder)} · ${ago(s.lastActivity)}${s.model ? ' · ' + esc(shortModel(s.model)) : ''}</div></div>
+      <div class="end"><button class="icon-btn${s.pinned ? ' on' : ''}" data-pin="${s.id}" title="${s.pinned ? 'Désépingler' : 'Épingler'}">${ic('star')}</button>${ic('chev')}</div>
+    </div>`;
+  }).join('') || '<div class="note" style="padding:0 18px">Lecture de ton historique…</div>';
+}
+function setProfile(p) {
+  S.state.profile = p; api('/api/state', { profile: p });
+  S.composer.scope = p !== 'qualite';
+  if (S.view === 'library') renderLibrary();
+}
+
+// ================== Suivi ==================
+const MODEL_COLORS = k => k.includes('Opus') ? '#7C3AED' : k.includes('Sonnet') ? '#A78BFA' : k.includes('Haiku') ? '#DDD6FE' : '#52525B';
+async function renderTrack() {
+  const el = $('#view-track');
+  const ss = S.sessions;
+  const withCost = ss.filter(s => s.cost != null);
+  const byFolder = new Map();
+  for (const s of withCost) { const k = s.scratch ? 'Sans dossier' : s.folder; byFolder.set(k, (byFolder.get(k) || 0) + s.cost); }
+  const byModel = new Map();
+  for (const s of withCost) for (const [m, u] of Object.entries(s.modelUsage || {})) byModel.set(shortModel(m), (byModel.get(shortModel(m)) || 0) + (u.costUSD || 0));
+  const bars = (map, colorFn) => { const arr = [...map].sort((a, b) => b[1] - a[1]).slice(0, 8); const max = arr[0]?.[1] || 1; return arr.map(([k, v]) => `<div class="bar-row"><span class="lab">${esc(k)}</span><span class="track"><i style="width:${v / max * 100}%;background:${colorFn(k)}"></i></span><span class="val">${fmtCost(v)}</span></div>`).join('') || '<div class="note">Pas encore de données</div>'; };
+  const { key, dir } = S.sort;
+  const rows = [...ss].sort((a, b) => ((a[key] ?? -1) > (b[key] ?? -1) ? 1 : -1) * dir);
+  const th = (k, l, num) => `<th class="${num ? 'num' : ''}" data-sort="${k}">${l}${key === k ? (dir < 0 ? ' ↓' : ' ↑') : ''}</th>`;
+  el.innerHTML = `<div class="page">
+    <div class="page-head"><h1>Suivi</h1><div data-quota>${quotaPill()}</div></div>
+    <div class="card">
+      <div class="card-head"><h2>Tes limites sur 30 jours</h2><span class="tag">mesuré</span></div>
+      <div id="quotaChart"><div class="note">Chargement…</div></div>
+      <div class="legend"><span><i style="background:#7C3AED"></i>Limite 5 h</span><span><i style="background:#3F3F46"></i>Limite semaine</span></div>
+    </div>
+    <div class="grid2">
+      <div class="card"><div class="card-head"><h2>Par dossier</h2><span class="tag">mesuré</span></div><div class="bars">${bars(byFolder, () => '#7C3AED')}</div></div>
+      <div class="card"><div class="card-head"><h2>Par modèle</h2><span class="tag">mesuré</span></div><div class="bars">${bars(byModel, MODEL_COLORS)}</div></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>Toutes les sessions</h2><span class="count">${ss.length}</span></div>
+      <p class="note">Montants en équivalent API, calculés par Claude Code. Avec un abonnement, ce n’est pas une facture mais ta consommation de quota.</p>
+      <div style="overflow-x:auto"><table class="data"><thead><tr>
+        ${th('title', 'Session')}${th('folder', 'Dossier')}${th('model', 'Modèle')}${th('ctx', 'Contexte', 1)}${th('cost', 'Conso', 1)}${th('lastActivity', 'Activité', 1)}
+      </tr></thead><tbody>${rows.map(s => `<tr data-open="${s.id}"><td class="title">${esc(s.title)}</td><td>${esc(s.scratch ? 'Sans dossier' : s.folder)}</td><td>${esc(shortModel(s.model))}</td><td class="num">${fmtK(s.ctx)}</td><td class="num">${fmtCost(s.cost)}</td><td class="num">${ago(s.lastActivity)}</td></tr>`).join('')}</tbody></table></div>
+    </div>
+  </div>`;
+  $$('th[data-sort]', el).forEach(h => h.onclick = () => { const k = h.dataset.sort; S.sort = { key: k, dir: S.sort.key === k ? -S.sort.dir : -1 }; renderTrack(); });
+  try { const q = await api('/api/quota'); const c = $('#quotaChart'); if (c) c.innerHTML = quotaChart(q.samples); } catch {}
+}
+function quotaChart(samples) {
+  const since = Date.now() - 30 * 864e5;
+  const pts = samples.filter(s => s.t >= since);
+  if (pts.length < 2) return '<div class="note">Pas assez de relevés sur les 30 derniers jours.</div>';
+  const W = 900, H = 220, P = { l: 40, r: 10, t: 14, b: 26 };
+  const x0 = pts[0].t, x1 = Date.now();
+  const X = t => P.l + (t - x0) / (x1 - x0) * (W - P.l - P.r);
+  const Y = v => P.t + (1 - v / 100) * (H - P.t - P.b);
+  // on coupe la courbe quand il n'y a pas eu de relevé pendant plus de 12 h
+  const line = k => pts.map((p, i) => `${i && p.t - pts[i - 1].t < 12 * 36e5 ? 'L' : 'M'}${X(p.t).toFixed(1)},${Y(p[k]).toFixed(1)}`).join('');
+  let grid = '';
+  for (const v of [0, 50, 100]) grid += `<line x1="${P.l}" x2="${W - P.r}" y1="${Y(v)}" y2="${Y(v)}" stroke="#ECECEE" stroke-width="1"/><text x="${P.l - 8}" y="${Y(v) + 4}" text-anchor="end" font-size="11" fill="#A1A1AA">${v}%</text>`;
+  let ticks = '';
+  for (let i = 0; i <= 5; i++) { const t = x0 + (x1 - x0) * i / 5; ticks += `<text x="${X(t)}" y="${H - 6}" text-anchor="middle" font-size="11" fill="#A1A1AA">${new Date(t).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' })}</text>`; }
+  const dots = (k, c) => pts.map(p => `<circle cx="${X(p.t).toFixed(1)}" cy="${Y(p[k]).toFixed(1)}" r="2.5" fill="${c}"><title>${new Date(p.t).toLocaleString('fr-FR')} : ${p[k]}%</title></circle>`).join('');
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}">${grid}${ticks}<path d="${line('week')}" fill="none" stroke="#3F3F46" stroke-width="2" stroke-linejoin="round"/><path d="${line('fiveHour')}" fill="none" stroke="#7C3AED" stroke-width="2" stroke-linejoin="round"/>${dots('week', '#3F3F46')}${dots('fiveHour', '#7C3AED')}</svg>`;
+}
+
+// ================== Réglages ==================
+async function renderLibrary() {
+  const el = $('#view-library');
+  const p = S.state.profile;
+  const cwd = S.draftCwd || S.state.lastCwd || knownFolders()[0]?.cwd || '';
+  const snip = code => `<div class="snippet"><button class="copy" data-copy="${esc(code)}">Copier</button>${esc(code)}</div>`;
+  el.innerHTML = `<div class="page">
+    <div class="page-head"><h1>Réglages</h1></div>
+    <div class="card">
+      <div class="card-head"><h2>Profil</h2><div class="seg" id="profileSeg">${PROFILES.map(x => `<button data-profile="${x.id}" class="${p === x.id ? 'on' : ''}">${x.label}</button>`).join('')}</div></div>
+      <p class="note">Le profil décide quel modèle et quel effort sont utilisés selon le type de tâche :</p>
+      <table class="data router"><thead><tr><th>Tâche</th><th>Modèle</th><th>Effort</th><th>Commande Terminal</th></tr></thead><tbody>
+      ${TASKS.map(t => { const [m, e] = ROUTES[p][t.id]; const cmd = `claude --model ${m} --effort ${e}`; return `<tr><td>${esc(t.label)}<div class="hint">${esc(t.hint)}</div></td><td>${MODEL_NAMES[m]}</td><td>${EFFORTS[e]}</td><td><code>${cmd}</code> <button class="icon-btn" data-copy="${cmd}" title="Copier">${ic('check')}</button></td></tr>`; }).join('')}
+      </tbody></table>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>Bons réflexes</h2></div>
+      <ul class="tips">
+        <li><b>Nouveau sujet</b> : nouvelle session plutôt que continuer une longue conversation.</li>
+        <li><b>Longue session</b> : « Compacter » (/compact) garde l’essentiel et allège chaque message.</li>
+        <li><b>Demande cadrée</b> : dis-lui quel fichier regarder. L’option « Cadrer la demande » l’ajoute pour toi.</li>
+        <li><b>Opus</b> seulement pour les vrais casse-têtes. Haiku et Sonnet suffisent pour le reste.</li>
+      </ul>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>Fichiers CLAUDE.md</h2><span class="count">${esc(cwd.split('/').pop() || '')}</span></div>
+      <p class="note">Ces fichiers sont renvoyés à chaque message : plus ils sont courts, moins chaque message coûte.</p>
+      <div id="mdAudit" class="note">Analyse…</div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>Raccourcis Terminal</h2></div>
+      <p class="note">À coller dans <code>~/.zshrc</code> pour lancer Claude Code dans le bon profil en un mot.</p>
+      ${snip("alias ceco='claude --model haiku --effort low'\nalias cbal='claude --model sonnet --effort medium'\nalias cmax='claude --model opus --effort high'")}
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>Affichage</h2></div>
+      <label class="check"><input type="checkbox" id="showArchived"${S.state.showArchived ? ' checked' : ''}> Afficher les conversations archivées dans l’app Claude</label>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>Arrêter Claude Pilot</h2><button class="btn btn-sm" id="quitBtn">Arrêter</button></div>
+      <p class="note" style="margin:0">Claude Pilot tourne en arrière-plan tant que tu ne l’arrêtes pas. Pour le rouvrir, relance l’app.</p>
+    </div>
+  </div>`;
+  $$('#profileSeg button', el).forEach(b => b.onclick = () => setProfile(b.dataset.profile));
+  $('#quitBtn', el).onclick = async () => { await api('/api/quit', {}).catch(() => {}); document.body.innerHTML = '<div class="empty"><div class="big">Claude Pilot est arrêté</div>Tu peux fermer cet onglet.</div>'; };
+  $('#showArchived', el).onchange = async e => { S.state.showArchived = e.target.checked; await api('/api/state', { showArchived: e.target.checked }); loadSessions(); };
+  try {
+    const j = await api('/api/claudemd?cwd=' + encodeURIComponent(cwd));
+    const total = j.files.filter(f => f.exists).reduce((a, f) => a + f.tokensEst, 0);
+    $('#mdAudit').innerHTML = j.files.map(f => `<div class="md-file"><div>${esc(f.label)}<code>${esc(f.path)}</code></div><span class="muted">${f.exists ? f.lines + ' lignes' : 'absent'}</span><span>${f.exists ? `<span class="chip ${f.tokensEst > 3000 ? 'red' : f.tokensEst > 1200 ? 'accent' : ''}">≈ ${fmtK(f.tokensEst)} tokens</span>` : ''}</span></div>`).join('') +
+      `<div style="margin-top:12px;color:var(--ink-2)">Total ≈ <b>${fmtK(total)} tokens</b> <span class="tag">estimé</span> ${total > 4000 ? '· à alléger' : '· ça va'}</div>`;
+  } catch (e) { $('#mdAudit').textContent = e.message; }
+}
+
+
+// ================== Comment ça marche ==================
+function renderInfo() {
+  const el = $('#view-info');
+  const arrow = `<span class="flow-arrow">${ic('arrow')}</span>`;
+  const node = (n, icon, title, text, cls = '') => `<div class="node ${cls}"><span class="node-ic">${n ? `<b>${n}</b>` : ic(icon)}</span><div class="node-t">${title}</div><div class="node-x">${text}</div></div>`;
+  const sec = (n, title, sub, body) => `<div class="card info-sec"><div class="info-head"><span class="info-n">${n}</span><div><h2>${title}</h2><p class="note" style="margin:4px 0 0">${sub}</p></div></div>${body}</div>`;
+  const [rm, re] = ROUTES[S.state.profile].bug;
+  el.innerHTML = `<div class="page">
+    <div class="page-head"><h1>Comment ça marche</h1></div>
+    <div class="card hero-info">
+      <div class="hero-pilo">${PILO}</div>
+      <div><h2 style="font-size:22px">Claude Pilot en une phrase</h2>
+      <p class="lead">Un tableau de bord qui tourne <b>sur ton ordinateur</b> : il retrouve toutes tes conversations Claude Code, choisit <b>le bon modèle</b> pour chaque tâche et te montre <b>où part ton quota</b>.</p></div>
+    </div>
+
+    ${sec(1, 'Le chemin d’un message', 'Ce qui se passe quand tu cliques sur « Envoyer ».', `
+      <div class="flow">
+        ${node('', 'chat', 'Toi', 'Tu décris ta tâche, en français, comme à un collègue.')}${arrow}
+        ${node('', 'tune', 'Claude Pilot', 'Choisit le modèle et l’effort, et ajoute le cadrage si tu l’as coché.', 'hl')}${arrow}
+        ${node('', 'terminal', 'Claude Code', 'Travaille dans ton dossier : lit, cherche, modifie tes fichiers.')}${arrow}
+        ${node('', 'star', 'Claude', 'Le modèle d’Anthropic réfléchit et répond.')}
+      </div>
+      <div class="flow-back">${ic('check')} Les étapes et la réponse s’affichent en direct. La conversation est enregistrée par Claude Code : tu la retrouves aussi dans l’app Claude.</div>`)}
+
+    ${sec(2, 'D’où viennent les informations', 'Claude Pilot ne fait que lire ce qui est déjà sur ton ordinateur.', `
+      <div class="sources">
+        <div class="srcs">
+          ${node('', 'chat', 'Tes conversations', 'Les fichiers que Claude Code écrit à chaque échange (dossier .claude).')}
+          ${node('', 'star', 'L’app Claude', 'Titres, conversations épinglées, et tes limites 5 h / semaine.')}
+          ${node('', 'folder', 'Tes fichiers CLAUDE.md', 'Les consignes que Claude relit à chaque message.')}
+        </div>
+        <span class="flow-arrow">${ic('arrow')}</span>
+        <div class="node hl big">${PILO}<div class="node-t">Claude Pilot</div><div class="node-x">Rassemble tout dans une seule page.</div></div>
+      </div>
+      <div class="flow-back">${ic('check')} Rien ne sort de ton ordinateur : la page n’est accessible que depuis cet ordinateur.</div>`)}
+
+    ${sec(3, 'Le routeur : le bon modèle pour chaque tâche', 'Inutile de sortir le plus gros modèle pour changer une couleur.', `
+      <div class="flow">
+        ${node(1, '', 'Ta demande', '« Corrige le bug du formulaire de connexion »')}${arrow}
+        ${node(2, '', 'Type de tâche', 'Détecté automatiquement : <b>Corriger un bug</b>')}${arrow}
+        ${node(3, '', 'Ton profil', '<b>' + esc(PROFILES.find(p => p.id === S.state.profile).label) + '</b> (à changer dans Réglages)')}${arrow}
+        ${node(4, '', 'Le réglage', `<b>${MODEL_NAMES[rm]}</b> · effort ${EFFORTS[re].toLowerCase()}`, 'hl')}
+      </div>
+      <div class="models">
+        <div class="model"><b>Haiku</b><span>Rapide et léger : petites modifs, questions.</span><i style="width:25%"></i></div>
+        <div class="model"><b>Sonnet</b><span>Le quotidien : bugs, fonctionnalités, contenu.</span><i style="width:55%"></i></div>
+        <div class="model"><b>Opus</b><span>Les vrais casse-têtes : architecture, bugs introuvables.</span><i style="width:100%"></i></div>
+        <div class="note" style="margin:4px 0 0">La barre donne une idée du coût par message. L’<b>effort</b> règle combien Claude réfléchit avant de répondre.</div>
+      </div>`)}
+
+    ${sec(4, 'Pourquoi les longues conversations coûtent cher', 'À chaque message, Claude relit toute la conversation depuis le début.', `
+      <div class="ctx-demo">
+        ${[1, 2, 3, 4, 5].map(i => `<div class="ctx-col"><i style="height:${18 * i}%"></i><span>Message ${i}</span></div>`).join('')}
+        <span class="flow-arrow">${ic('arrow')}</span>
+        <div class="ctx-col good"><i style="height:22%"></i><span>Après « Compacter »</span></div>
+      </div>
+      <ul class="tips" style="margin-top:14px">
+        <li><b>Compacter</b> (/compact) : Claude résume la conversation et garde l’essentiel. Les messages suivants coûtent beaucoup moins.</li>
+        <li><b>Repartir à neuf</b> : pour un nouveau sujet, ouvre une nouvelle session plutôt que de continuer l’ancienne.</li>
+        <li>Claude Pilot te prévient quand une conversation devient lourde, en haut de la conversation.</li>
+      </ul>`)}
+
+    ${sec(5, 'Pendant que Claude travaille', 'Tu vois en direct ce qu’il fait, étape par étape.', `
+      <div class="grid2">
+        <div class="demo">
+          <div class="demo-t">Son plan</div>
+          <div class="plan-item done"><span class="dot done">${ic('check')}</span>Trouver le formulaire</div>
+          <div class="plan-item now"><span class="dot now">2</span>Corriger la validation</div>
+          <div class="plan-item todo"><span class="dot">3</span>Tester la connexion</div>
+        </div>
+        <div class="demo">
+          <div class="demo-t">Ses actions</div>
+          <ol class="steps-list" style="display:block;padding:0">
+            <li class="step"><span class="dot done">${ic('check')}</span><div class="step-txt"><div class="step-lab">Cherche <b>loginForm</b></div></div></li>
+            <li class="step"><span class="dot done">${ic('check')}</span><div class="step-txt"><div class="step-lab">Lit <b>login.js</b></div></div></li>
+            <li class="step"><span class="dot now"><span class="spin"></span></span><div class="step-txt"><div class="step-lab">Modifie <b>login.js</b></div></div></li>
+          </ol>
+        </div>
+      </div>
+      <p class="note" style="margin:12px 0 0">Une fois fini, les étapes se replient en une ligne (« 6 étapes ») : clique dessus pour les revoir.</p>`)}
+
+    ${sec(6, 'Les quatre pages', 'Tout est accessible depuis la barre de gauche.', `
+      <div class="pages">
+        <div class="pg">${ic('home')}<b>Accueil</b><span>Lancer une nouvelle tâche et reprendre une conversation récente.</span></div>
+        <div class="pg">${ic('chat')}<b>Conversation</b><span>Discuter avec Claude, voir ses étapes, renommer, épingler, compacter.</span></div>
+        <div class="pg">${ic('chart')}<b>Suivi</b><span>Tes limites dans le temps et ce que consomme chaque dossier et chaque modèle.</span></div>
+        <div class="pg">${ic('sliders')}<b>Réglages</b><span>Ton profil, le tableau du routeur et le poids de tes fichiers CLAUDE.md.</span></div>
+      </div>`)}
+
+    ${sec(7, 'Les limites 5 h et semaine', 'Les deux compteurs en haut de l’accueil.', `
+      <div class="grid2">
+        <div class="demo"><div class="demo-t">Limite 5 h</div><div class="meter"><i style="width:26%"></i></div><p class="note" style="margin:8px 0 0">Ce que tu as utilisé sur les 5 dernières heures. Elle se libère au fil du temps.</p></div>
+        <div class="demo"><div class="demo-t">Limite semaine</div><div class="meter"><i style="width:10%;background:var(--ink-2)"></i></div><p class="note" style="margin:8px 0 0">Ton total de la semaine. Ces chiffres sont relevés par l’app Claude elle-même.</p></div>
+      </div>`)}
+  </div>`;
+}
+
+// ================== Renommer ==================
+function startRename(id, el) {
+  const s = byId(id); if (!s || !el) return;
+  const input = document.createElement('input');
+  input.className = 'rename-input'; input.value = s.title; input.maxLength = 140;
+  el.replaceWith(input); input.focus(); input.select();
+  let done = false;
+  const finish = async save => {
+    if (done) return; done = true;
+    const t = input.value.trim();
+    if (save && t && t !== s.title) {
+      try { await api('/api/rename', { id, title: t }); s.title = t; toast('Conversation renommée'); } catch (e) { toast(e.message); }
+    }
+    renderSide(); if (S.view === 'session') renderSessionHead(); if (S.view === 'home') renderHomeData();
+  };
+  input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); finish(true); } if (e.key === 'Escape') finish(false); });
+  input.addEventListener('blur', () => finish(true));
+  input.addEventListener('click', e => e.stopPropagation());
+}
+
+// ================== Évènements globaux ==================
+document.addEventListener('click', e => {
+  if (e.target.closest('.rename-input')) return;
+  const cp = e.target.closest('[data-copy]'); if (cp) { copy(cp.dataset.copy); return; }
+  const pin = e.target.closest('[data-pin]'); if (pin) { e.stopPropagation(); togglePin(pin.dataset.pin); return; }
+  const rn = e.target.closest('[data-rename]'); if (rn) { e.stopPropagation(); const box = rn.closest('[data-open], .s-head'); startRename(rn.dataset.rename, $('.conv-title, .t', box)); return; }
+  const st = e.target.closest('.steps-head'); if (st) { const g = st.parentElement; g.classList.toggle('open'); const k = g.dataset.steps; g.classList.contains('open') ? S.openSteps.add(k) : S.openSteps.delete(k); return; }
+  const tf = e.target.closest('[data-togglefolders]'); if (tf) { S.showFolders = !S.showFolders; renderSide(); return; }
+  const nw = e.target.closest('[data-newin]'); if (nw) { newSession(nw.dataset.newin); return; }
+  const op = e.target.closest('[data-open]'); if (op) { openSession(op.dataset.open); return; }
+  const fd = e.target.closest('[data-folder]'); if (fd) { const k = fd.dataset.folder; S.openFolders.has(k) ? S.openFolders.delete(k) : S.openFolders.add(k); renderSide(); return; }
+  const nv = e.target.closest('.nav-item'); if (nv) { show(nv.dataset.view); return; }
+});
+document.addEventListener('dblclick', e => {
+  const c = e.target.closest('.conv[data-open]'); if (c) startRename(c.dataset.open, $('.conv-title', c));
+});
+$('#newSessionBtn').onclick = () => newSession();
+$('#search').addEventListener('input', e => { S.search = e.target.value.trim(); renderSide(); });
+document.addEventListener('keydown', e => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#search').focus(); }
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'n') { e.preventDefault(); newSession(); }
+});
+
+(async function init() {
+  hydrateIcons();
+  $('.brand').insertAdjacentHTML('afterbegin', PILO);
+  try { S.state = { ...S.state, ...(await api('/api/state')) }; } catch {}
+  S.composer.scope = S.state.profile !== 'qualite';
+  await loadSessions();
+  show('home');
+  // reprendre l'affichage des runs encore actifs (ex. après rechargement de la page)
+  try {
+    const { runs } = await api('/api/runs');
+    for (const r of runs) if (r.sessionId) { const live = { running: true, items: [], runId: r.runId, sessionId: r.sessionId }; S.live.set(r.sessionId, live); follow(live, r.sessionId); }
+  } catch {}
+  setInterval(() => { if (document.visibilityState === 'visible') loadSessions(); }, 6000);
+})();

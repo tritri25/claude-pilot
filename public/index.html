@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light only">
+  <title>Claude Pilot</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+  <script>window.PILOT_TOKEN = "__TOKEN__"; window.PILOT_USER = "__USER__"; window.PILOT_OS = "__OS__";</script>
+</head>
+<body>
+  <div class="app">
+    <aside class="side">
+      <div class="brand">Claude<span>Pilot</span></div>
+
+      <button class="btn btn-primary btn-block" id="newSessionBtn"><span data-ic="plus"></span> Nouvelle session</button>
+
+      <label class="search">
+        <span data-ic="search"></span>
+        <input id="search" placeholder="Rechercher" autocomplete="off">
+        <kbd>⌘K</kbd>
+      </label>
+
+      <nav class="nav">
+        <button class="nav-item active" data-view="home"><span data-ic="home"></span> Accueil</button>
+        <button class="nav-item" data-view="track"><span data-ic="chart"></span> Suivi</button>
+        <button class="nav-item" data-view="library"><span data-ic="sliders"></span> Réglages</button>
+        <button class="nav-item" data-view="info"><span data-ic="info"></span> Comment ça marche</button>
+      </nav>
+
+      <div class="side-scroll" id="sideList"></div>
+      <div class="scan" id="scanInfo"></div>
+    </aside>
+
+    <main class="main">
+      <section class="view" id="view-home"></section>
+      <section class="view hidden" id="view-session"></section>
+      <section class="view hidden" id="view-track"></section>
+      <section class="view hidden" id="view-library"></section>
+      <section class="view hidden" id="view-info"></section>
+    </main>
+  </div>
+
+  <div class="toast hidden" id="toast"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

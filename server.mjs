@@ -1,0 +1,645 @@
+// Claude Pilot — serveur local du dashboard Claude Code.
+// Lit tes sessions Claude Code (~/.claude/projects + app desktop), ta conso réelle,
+// et lance Claude Code en arrière-plan pour discuter depuis le dashboard.
+// Aucune dépendance : `node server.mjs` puis http://localhost:4747
+
+import http from 'node:http';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
+import readline from 'node:readline';
+import { spawn, execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC = path.join(ROOT, 'public');
+const HOME = os.homedir();
+const IS_WIN = process.platform === 'win32';
+const IS_MAC = process.platform === 'darwin';
+const PROJECTS = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(HOME, '.claude'), 'projects');
+// Dossier de l'app Claude (desktop) : sessions de l'app et relevés de limites
+const APP = process.env.CLAUDE_APP_DIR || (IS_WIN ? path.join(process.env.APPDATA || path.join(HOME, 'AppData', 'Roaming'), 'Claude')
+  : IS_MAC ? path.join(HOME, 'Library', 'Application Support', 'Claude') : path.join(HOME, '.config', 'Claude'));
+// Données du dashboard (épingles, titres, cache) : dossier « data » à côté du code en développement,
+// sinon dans le dossier utilisateur pour que l'app installée n'écrive jamais dans son propre paquet.
+const USER_DATA = IS_WIN ? path.join(process.env.APPDATA || path.join(HOME, 'AppData', 'Roaming'), 'Claude Pilot')
+  : IS_MAC ? path.join(HOME, 'Library', 'Application Support', 'Claude Pilot') : path.join(HOME, '.config', 'claude-pilot');
+const DATA = process.env.PILOT_DATA || (fs.existsSync(path.join(ROOT, 'data')) ? path.join(ROOT, 'data') : USER_DATA);
+const OPEN_BROWSER = process.argv.includes('--open');
+const PORT = Number(process.env.PORT || 4747);
+const TOKEN = crypto.randomBytes(18).toString('hex');
+let USER_FIRST = '';
+if (IS_MAC) try { USER_FIRST = (await new Promise(r => execFile('id', ['-F'], (e, out) => r(e ? '' : out)))).trim().split(/\s+/)[0]; } catch {}
+if (!USER_FIRST) { const u = os.userInfo().username; USER_FIRST = u.charAt(0).toUpperCase() + u.slice(1); }
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+fs.mkdirSync(DATA, { recursive: true });
+const STATE_FILE = path.join(DATA, 'state.json');
+const CACHE_FILE = path.join(DATA, 'cache.json');
+
+// ---------- état (épingles, profil, préférences) ----------
+const defaultState = { pins: [], profile: 'equilibre', lastCwd: '', permissionMode: 'auto', showArchived: false, titles: {}, unpins: [] };
+let state = { ...defaultState, ...readJSON(STATE_FILE, {}) };
+function saveState() { fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2)); }
+
+function readJSON(file, fallback) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
+}
+
+// ---------- binaire Claude Code ----------
+// Prend la version la plus récente entre celle du PATH et celle livrée avec l'app desktop.
+function findClaudeBin() {
+  if (process.env.CLAUDE_BIN) return process.env.CLAUDE_BIN;
+  const candidates = [];
+  const bundled = path.join(APP, 'claude-code');
+  try {
+    const exe = IS_WIN ? 'claude.exe' : 'claude';
+    for (const v of fs.readdirSync(bundled)) {
+      if (!/^\d+\.\d+/.test(v)) continue;
+      // selon les versions : <v>/claude, <v>/<id>/claude ou <v>/<id>/claude.app/Contents/MacOS/claude
+      const dirs = [path.join(bundled, v), ...safeReaddir(path.join(bundled, v)).map(d => path.join(bundled, v, d))];
+      for (const d of dirs) for (const p of [path.join(d, exe), path.join(d, 'claude.app', 'Contents', 'MacOS', 'claude')]) {
+        try { if (fs.statSync(p).isFile()) { candidates.push({ p, v }); break; } } catch {}
+      }
+    }
+  } catch {}
+  const known = IS_WIN
+    ? [path.join(HOME, '.local', 'bin', 'claude.exe'), path.join(process.env.APPDATA || '', 'npm', 'claude.cmd'), path.join(HOME, '.claude', 'local', 'claude.exe')]
+    : ['/usr/local/bin/claude', '/opt/homebrew/bin/claude', path.join(HOME, '.local/bin/claude'), path.join(HOME, '.claude/local/claude')];
+  // et ce que le PATH connaît
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+    if (!dir) continue;
+    for (const n of IS_WIN ? ['claude.exe', 'claude.cmd'] : ['claude']) known.push(path.join(dir, n));
+  }
+  for (const p of known) {
+    if (fs.existsSync(p)) candidates.push({ p, v: '0' });
+  }
+  const cmp = (a, b) => {
+    const x = a.split('.').map(Number), y = b.split('.').map(Number);
+    for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0);
+    return 0;
+  };
+  candidates.sort((a, b) => cmp(b.v, a.v));
+  return candidates[0]?.p || (IS_WIN ? 'claude.exe' : 'claude');
+}
+// Sous Windows, une installation npm donne un « claude.cmd » : on lance directement son script Node
+// (lancer un .cmd demanderait un shell, et donc de protéger chaque argument).
+function claudeCommand(args) {
+  if (IS_WIN && /\.(cmd|bat)$/i.test(CLAUDE_BIN)) {
+    const cli = path.join(path.dirname(CLAUDE_BIN), 'node_modules', '@anthropic-ai', 'claude-code', 'cli.js');
+    if (fs.existsSync(cli)) return [process.execPath, [cli, ...args]];
+  }
+  return [CLAUDE_BIN, args];
+}
+const CLAUDE_BIN = findClaudeBin();
+
+// Environnement propre : on retire ce qui viendrait d'une session Claude parente.
+function cleanEnv() {
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) {
+    if (k.startsWith('CLAUDE_CODE_') || k.startsWith('CLAUDE_AGENT_') || k === 'CLAUDECODE' || k === 'ANTHROPIC_BASE_URL' || k === 'CLAUDE_PID' || k === 'CLAUDE_EFFORT' || k === 'AI_AGENT') delete env[k];
+  }
+  const extra = IS_WIN ? [path.join(HOME, '.local', 'bin')] : ['/usr/local/bin', '/opt/homebrew/bin', path.join(HOME, '.local/bin')];
+  const key = Object.keys(env).find(k => k.toUpperCase() === 'PATH') || 'PATH';
+  env[key] = [env[key], ...extra].filter(Boolean).join(path.delimiter);
+  return env;
+}
+
+// ---------- index des sessions ----------
+const SCAN_VERSION = 2; // à incrémenter si la lecture des transcripts change
+let cache = readJSON(CACHE_FILE, {}); // filePath -> { mtimeMs, size, stats }
+let scan = { running: false, done: 0, total: 0 };
+let desktopById = new Map();
+let recentFolders = [];
+
+function readDesktopRecords() {
+  const map = new Map();
+  const root = path.join(APP, 'claude-code-sessions');
+  let recents = [];
+  try {
+    for (const acc of fs.readdirSync(root)) {
+      for (const org of safeReaddir(path.join(root, acc))) {
+        const dir = path.join(root, acc, org);
+        for (const f of safeReaddir(dir)) {
+          if (!f.startsWith('local_') || !f.endsWith('.json')) continue;
+          const r = readJSON(path.join(dir, f), null);
+          if (!r || !r.cliSessionId) continue;
+          const prev = map.get(r.cliSessionId);
+          if (prev && (prev.lastActivityAt || 0) > (r.lastActivityAt || 0)) continue;
+          map.set(r.cliSessionId, {
+            desktopId: r.sessionId, title: r.title, cwd: r.cwd, createdAt: r.createdAt,
+            lastActivityAt: r.lastActivityAt, model: r.model, effort: r.effort,
+            archived: !!r.isArchived, starred: !!r.isStarred, permissionMode: r.permissionMode,
+          });
+          if (Array.isArray(r.scratchPromptRecents) && (r.lastActivityAt || 0) > (recents.t || 0)) {
+            recents = r.scratchPromptRecents.slice(); recents.t = r.lastActivityAt;
+          }
+        }
+      }
+    }
+  } catch {}
+  desktopById = map;
+  recentFolders = Array.from(recents);
+}
+function safeReaddir(d) { try { return fs.readdirSync(d); } catch { return []; } }
+
+function listTranscriptFiles() {
+  const out = [];
+  for (const proj of safeReaddir(PROJECTS)) {
+    const dir = path.join(PROJECTS, proj);
+    for (const f of safeReaddir(dir)) {
+      if (!f.endsWith('.jsonl')) continue;
+      const id = f.slice(0, -6);
+      if (!UUID.test(id)) continue;
+      const file = path.join(dir, f);
+      try { const st = fs.statSync(file); out.push({ id, file, proj, mtimeMs: st.mtimeMs, size: st.size }); } catch {}
+    }
+  }
+  return out;
+}
+
+// Type de la ligne : en tête pour les métadonnées, plus loin pour user/assistant/system.
+function lineType(line) {
+  if (line.startsWith('{"type":"')) { const e = line.indexOf('"', 9); return line.slice(9, e); }
+  if (line.includes('"type":"assistant","uuid"')) return 'assistant';
+  if (line.includes('"type":"system","subtype"')) return 'system';
+  if (line.includes('"type":"user",')) return 'user';
+  return null;
+}
+
+const RX = {
+  model: /"model":"(claude-[^"]+)"/,
+  usage: /"usage":\{"input_tokens":(\d+),"cache_creation_input_tokens":(\d+),"cache_read_input_tokens":(\d+),"output_tokens":(\d+)/,
+  cwd: /"cwd":"((?:[^"\\]|\\.)*)"/,
+  ts: /"timestamp":"([^"]+)"/,
+  effort: /"effort":"([a-z]+)"/,
+};
+
+// Lit un transcript ligne par ligne sans tout parser (certains font près d'1 Go).
+async function scanTranscript(file) {
+  const s = {
+    cwd: '', firstTs: null, lastTs: null, title: '', aiTitle: '', firstPrompt: '', lastPrompt: '',
+    prompts: 0, cost: null, modelUsage: null, linesAdded: 0, linesRemoved: 0, durationMs: 0,
+    ctx: 0, lastModel: '', tokens: { in: 0, out: 0, cacheRead: 0, cacheWrite: 0 }, models: {}, compactions: 0,
+  };
+  const rl = readline.createInterface({ input: fs.createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
+  for await (const line of rl) {
+    if (!line) continue;
+    const t = lineType(line);
+    if (!t) continue;
+    if (t === 'assistant') {
+      if (line.includes('"isSidechain":true')) continue;
+      const u = RX.usage.exec(line);
+      const m = RX.model.exec(line);
+      const model = m ? m[1] : '';
+      if (u && model && model !== '<synthetic>') {
+        const [i, cw, cr, o] = u.slice(1).map(Number);
+        s.tokens.in += i; s.tokens.cacheWrite += cw; s.tokens.cacheRead += cr; s.tokens.out += o;
+        s.ctx = i + cw + cr + o; s.lastModel = model;
+        s.models[model] = (s.models[model] || 0) + 1;
+      }
+      const ts = lastMatch(line, /"timestamp":"([^"]+)"/g); if (ts) { s.lastTs = ts; if (!s.firstTs) s.firstTs = ts; }
+      const c = RX.cwd.exec(line); if (c) s.cwd = unescapeJson(c[1]);
+    } else if (t === 'user') {
+      const c = RX.cwd.exec(line); if (c) s.cwd = unescapeJson(c[1]);
+      const ts = lastMatch(line, /"timestamp":"([^"]+)"/g); if (ts) { s.lastTs = ts; if (!s.firstTs) s.firstTs = ts; }
+      if (line.includes('"isSidechain":true') || line.includes('"tool_result"') || line.includes('"isMeta":true')) continue;
+      if (line.includes('"isCompactSummary":true')) { s.compactions++; continue; }
+      if (line.length > 300000) continue;
+      let o; try { o = JSON.parse(line); } catch { continue; }
+      const text = userText(o.message?.content);
+      if (!text || eventTag(text)) continue;
+      s.prompts++;
+      if (!s.firstPrompt) s.firstPrompt = text.slice(0, 200);
+    } else if (t === 'cost-state') {
+      try {
+        const o = JSON.parse(line);
+        s.cost = o.totalCostUSD; s.modelUsage = o.modelUsage; s.linesAdded = o.totalLinesAdded || 0;
+        s.linesRemoved = o.totalLinesRemoved || 0; s.durationMs = o.totalAPIDuration || 0;
+      } catch {}
+    } else if (t === 'custom-title') {
+      try { s.title = JSON.parse(line).customTitle || s.title; } catch {}
+    } else if (t === 'ai-title') {
+      try { const o = JSON.parse(line); s.aiTitle = o.aiTitle || o.title || s.aiTitle; } catch {}
+    } else if (t === 'last-prompt') {
+      try { s.lastPrompt = (JSON.parse(line).lastPrompt || '').slice(0, 200); } catch {}
+    } else if (t === 'relocated') {
+      try { const o = JSON.parse(line); if (o.relocatedCwd) s.cwd = o.relocatedCwd; } catch {}
+    } else if (t === 'system' && line.includes('"compact_boundary"')) {
+      s.compactions++;
+    }
+  }
+  return s;
+}
+function lastMatch(str, rx) { let m, last = null; while ((m = rx.exec(str))) last = m[1]; return last; }
+function unescapeJson(s) { try { return JSON.parse('"' + s + '"'); } catch { return s; } }
+
+// Messages automatiques (notifications de tâches, évènements de l'app) : pas tapés par toi.
+function eventTag(text) {
+  const m = /^<([a-z][a-z-]*)>([\s\S]*)<\/\1>$/.exec(text.trim());
+  if (!m) return null;
+  const sum = /<summary>([\s\S]*?)<\/summary>/.exec(m[2]);
+  return '🔔 ' + (sum ? sum[1].trim().slice(0, 140) : m[1].replace(/-/g, ' '));
+}
+
+function userText(content) {
+  let text = '';
+  if (typeof content === 'string') text = content;
+  else if (Array.isArray(content)) text = content.filter(b => b.type === 'text').map(b => b.text).join('\n');
+  text = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '')
+    .replace(/<(local-command-[a-z]+|command-[a-z]+)>[\s\S]*?<\/\1>/g, m => {
+      const name = /<command-name>([\s\S]*?)<\/command-name>/.exec(m); return name ? name[1] : '';
+    })
+    .replace(/<pasted_content[^>]*>[\s\S]*?<\/pasted_content[^>]*>/g, '[texte collé]')
+    .trim();
+  if (Array.isArray(content) && content.some(b => b.type === 'image')) text = (text ? text + '\n' : '') + '[image]';
+  return text;
+}
+
+async function runScan() {
+  if (scan.running) return;
+  scan.running = true;
+  try {
+    readDesktopRecords();
+    const files = listTranscriptFiles();
+    const todo = files.filter(f => { const c = cache[f.file]; return !c || c.v !== SCAN_VERSION || c.mtimeMs !== f.mtimeMs || c.size !== f.size; });
+    scan.total = todo.length; scan.done = 0;
+    // les plus récents d'abord, pour que l'accueil se remplisse vite
+    todo.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    let i = 0;
+    const worker = async () => {
+      while (i < todo.length) {
+        const f = todo[i++];
+        try { cache[f.file] = { v: SCAN_VERSION, mtimeMs: f.mtimeMs, size: f.size, stats: await scanTranscript(f.file) }; } catch {}
+        scan.done++;
+        if (scan.done % 20 === 0) fs.writeFile(CACHE_FILE, JSON.stringify(cache), () => {});
+      }
+    };
+    await Promise.all([worker(), worker(), worker()]);
+    for (const k of Object.keys(cache)) if (!files.some(f => f.file === k)) delete cache[k];
+    fs.writeFile(CACHE_FILE, JSON.stringify(cache), () => {});
+  } finally { scan.running = false; }
+}
+
+const TMP = os.tmpdir().replace(/\\/g, '/').toLowerCase();
+function isScratch(cwd) {
+  if (!cwd) return true;
+  const c = cwd.replace(/\\/g, '/');
+  return c.includes('/scratch-workspaces/') || /^\/(private\/)?(tmp|var\/folders)\//.test(c) || c.toLowerCase().startsWith(TMP + '/');
+}
+
+function buildSessions() {
+  const files = listTranscriptFiles();
+  const out = [];
+  const seen = new Set();
+  for (const f of files) {
+    const c = cache[f.file]?.stats;
+    const d = desktopById.get(f.id);
+    if (!c && !d) continue;
+    if (c && c.prompts === 0 && !d) continue;
+    seen.add(f.id);
+    out.push(merge(f.id, f, c, d));
+  }
+  return out.filter(s => state.showArchived || !s.archived).sort((a, b) => b.lastActivity - a.lastActivity);
+}
+
+function merge(id, f, c, d) {
+  const cwd = d?.cwd || c?.cwd || '';
+  const lastTs = c?.lastTs ? Date.parse(c.lastTs) : 0;
+  const title = state.titles?.[id] || d?.title || c?.title || c?.aiTitle || c?.firstPrompt || 'Session sans titre';
+  return {
+    id, title: title.replace(/\s+/g, ' ').slice(0, 140), cwd,
+    folder: isScratch(cwd) ? 'Sans dossier' : path.basename(cwd),
+    scratch: isScratch(cwd),
+    source: d ? 'desktop' : 'cli',
+    lastActivity: Math.max(d?.lastActivityAt || 0, lastTs || 0, f ? Math.min(f.mtimeMs, Date.now()) : 0),
+    createdAt: d?.createdAt || (c?.firstTs ? Date.parse(c.firstTs) : 0),
+    model: c?.lastModel || d?.model || '', effort: d?.effort || '',
+    permissionMode: d?.permissionMode || '',
+    archived: !!d?.archived,
+    // épinglée ici, ou étoilée dans l'app Claude (sauf si on l'a désépinglée ici)
+    pinned: state.pins.includes(id) || (!!d?.starred && !(state.unpins || []).includes(id)),
+    prompts: c?.prompts || 0, lastPrompt: c?.lastPrompt || '',
+    ctx: c?.ctx || 0, compactions: c?.compactions || 0,
+    cost: c?.cost ?? null, modelUsage: c?.modelUsage || null, tokens: c?.tokens || null,
+    linesAdded: c?.linesAdded || 0, linesRemoved: c?.linesRemoved || 0,
+    sizeMB: f ? +(f.size / 1e6).toFixed(1) : 0,
+    running: [...runs.values()].some(r => r.sessionId === id && !r.ended),
+    indexed: !!c,
+  };
+}
+
+// ---------- messages d'une session (lecture en flux, on garde la fin) ----------
+async function readMessages(id, limit = 400) {
+  const f = listTranscriptFiles().find(x => x.id === id);
+  if (!f) return [];
+  const items = [];
+  const push = it => { items.push(it); if (items.length > limit * 1.5) items.splice(0, items.length - limit); };
+  const rl = readline.createInterface({ input: fs.createReadStream(f.file, { encoding: 'utf8' }), crlfDelay: Infinity });
+  for await (const line of rl) {
+    if (!line) continue;
+    const t = lineType(line);
+    if (t !== 'user' && t !== 'assistant' && t !== 'system') continue;
+    if (line.includes('"isSidechain":true')) continue;
+    if (t === 'system') {
+      if (line.includes('"compact_boundary"')) push({ role: 'marker', text: 'Contexte compacté (/compact)' });
+      continue;
+    }
+    if (t === 'user') {
+      if (line.includes('"tool_result"') || line.includes('"isMeta":true')) continue;
+      if (line.includes('"isCompactSummary":true')) { push({ role: 'marker', text: 'Résumé de contexte chargé' }); continue; }
+      if (line.length > 400000) continue;
+      let o; try { o = JSON.parse(line); } catch { continue; }
+      const text = userText(o.message?.content);
+      const ev = eventTag(text);
+      if (ev) push({ role: 'marker', text: ev });
+      else if (text) push({ role: 'user', text: text.slice(0, 8000), ts: o.timestamp });
+      continue;
+    }
+    if (line.length > 2000000) continue;
+    let o; try { o = JSON.parse(line); } catch { continue; }
+    const content = o.message?.content;
+    if (!Array.isArray(content)) continue;
+    for (const b of content) {
+      if (b.type === 'text' && b.text?.trim()) push({ role: 'assistant', text: b.text.slice(0, 20000), ts: o.timestamp, model: o.message.model });
+      else if (b.type === 'tool_use') push(toolItem(b));
+    }
+  }
+  return items.slice(-limit);
+}
+
+// Une étape lisible : quel outil, sur quoi, et le plan (TodoWrite) s'il y en a un
+function toolItem(b) {
+  const i = b.input || {};
+  const it = { role: 'tool', name: b.name, summary: toolSummary(b.name, i) };
+  if (i.description && b.name === 'Bash') it.desc = String(i.description).slice(0, 160);
+  if (Array.isArray(i.todos)) it.todos = i.todos.slice(0, 30).map(t => ({ text: String(t.content || t.subject || '').slice(0, 200), active: String(t.activeForm || '').slice(0, 200), status: t.status }));
+  return it;
+}
+function toolSummary(name, input = {}) {
+  const v = input.file_path || input.command || input.pattern || input.url || input.query || input.description || input.prompt || input.skill || '';
+  return String(v).replace(HOME, '~').replace(/\s+/g, ' ').slice(0, 160);
+}
+
+// ---------- quota mesuré par l'app desktop ----------
+function readQuota() {
+  const h = readJSON(path.join(APP, 'plan-usage-history.json'), { samples: [] });
+  const samples = (h.samples || []).filter(s => s.u).map(s => ({ t: s.t, fiveHour: s.u.fh, week: s.u.sd }));
+  samples.sort((a, b) => a.t - b.t);
+  return { samples, latest: samples[samples.length - 1] || null };
+}
+
+// ---------- CLAUDE.md ----------
+function claudeMdAudit(cwd) {
+  const files = [{ label: 'Global (~/.claude/CLAUDE.md)', p: path.join(HOME, '.claude', 'CLAUDE.md') }];
+  if (cwd && !isScratch(cwd)) {
+    files.push({ label: 'Projet CLAUDE.md', p: path.join(cwd, 'CLAUDE.md') });
+    files.push({ label: 'Projet .claude/CLAUDE.md', p: path.join(cwd, '.claude', 'CLAUDE.md') });
+    files.push({ label: 'CLAUDE.local.md', p: path.join(cwd, 'CLAUDE.local.md') });
+    const slug = cwd.replace(/[^a-zA-Z0-9]/g, '-');
+    files.push({ label: 'Mémoire auto (MEMORY.md)', p: path.join(PROJECTS, slug, 'memory', 'MEMORY.md') });
+  }
+  return files.map(f => {
+    try {
+      const txt = fs.readFileSync(f.p, 'utf8');
+      return { label: f.label, path: f.p.replace(HOME, '~'), exists: true, lines: txt.split('\n').length, chars: txt.length, tokensEst: Math.round(txt.length / 3.6) };
+    } catch { return { label: f.label, path: f.p.replace(HOME, '~'), exists: false }; }
+  });
+}
+
+// ---------- lancer Claude Code ----------
+const runs = new Map(); // runId -> { proc, events[], clients:Set, sessionId, ended }
+
+function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name }) {
+  if (sessionId && !UUID.test(sessionId)) throw new Error('Session invalide');
+  if (!cwd || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) throw new Error("Ce dossier n'existe pas : " + cwd);
+  if (!prompt || !prompt.trim()) throw new Error('Message vide');
+  if (model && !/^[a-z0-9.-]{2,40}$/.test(model)) throw new Error('Modèle invalide');
+  if (effort && !['low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) throw new Error('Effort invalide');
+  if (permissionMode && !['auto', 'default', 'acceptEdits', 'plan', 'bypassPermissions'].includes(permissionMode)) throw new Error('Permissions invalides');
+  const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
+  if (model) args.push('--model', model);
+  if (effort) args.push('--effort', effort);
+  if (permissionMode) args.push('--permission-mode', permissionMode);
+  if (sessionId) args.push('--resume', sessionId);
+  else if (name) args.push('--name', name.slice(0, 80));
+  const runId = crypto.randomUUID();
+  const [cmd, cmdArgs] = claudeCommand(args);
+  const proc = spawn(cmd, cmdArgs, { cwd, env: cleanEnv(), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+  const run = { proc, events: [], clients: new Set(), sessionId: sessionId || null, ended: false, cwd };
+  runs.set(runId, run);
+  const emit = ev => {
+    run.events.push(ev);
+    const data = `data: ${JSON.stringify(ev)}\n\n`;
+    for (const res of run.clients) res.write(data);
+  };
+  proc.stdin.end(prompt);
+  readline.createInterface({ input: proc.stdout }).on('line', line => {
+    let o; try { o = JSON.parse(line); } catch { return; }
+    if (o.session_id && !run.sessionId) { run.sessionId = o.session_id; emit({ k: 'session', sessionId: o.session_id }); }
+    if (o.type === 'stream_event') {
+      const e = o.event;
+      if (e?.type === 'content_block_delta' && e.delta?.type === 'text_delta') emit({ k: 'delta', text: e.delta.text });
+      else if (e?.type === 'content_block_start' && e.content_block?.type === 'text') emit({ k: 'textStart' });
+      else if (e?.type === 'content_block_start' && e.content_block?.type === 'thinking') emit({ k: 'thinking' });
+    } else if (o.type === 'assistant') {
+      if (o.message?.model === '<synthetic>') return; // message d'erreur interne, déjà dans le résultat
+      for (const b of o.message?.content || []) {
+        if (b.type === 'tool_use') emit({ k: 'tool', ...toolItem(b) });
+        else if (b.type === 'text') emit({ k: 'text', text: b.text });
+      }
+    } else if (o.type === 'system' && o.subtype === 'api_retry') {
+      emit({ k: 'status', text: `Nouvelle tentative (${o.attempt}/${o.max_retries})…` });
+    } else if (o.type === 'system' && o.subtype === 'compact_boundary') {
+      emit({ k: 'status', text: 'Contexte compacté' });
+    } else if (o.type === 'result') {
+      emit({ k: 'result', isError: !!o.is_error, text: o.result, cost: o.total_cost_usd, durationMs: o.duration_ms, turns: o.num_turns, usage: o.usage, authError: o.api_error_status === 401 });
+    }
+  });
+  let errBuf = '';
+  proc.stderr.on('data', d => { errBuf += d.toString(); if (errBuf.length > 4000) errBuf = errBuf.slice(-4000); });
+  proc.on('error', err => { emit({ k: 'error', text: 'Impossible de lancer Claude Code : ' + err.message }); });
+  proc.on('close', code => {
+    if (code && errBuf.trim()) emit({ k: 'error', text: errBuf.trim().slice(-1500) });
+    run.ended = true; emit({ k: 'end', code });
+    for (const res of run.clients) res.end();
+    run.clients.clear();
+    setTimeout(() => runs.delete(runId), 10 * 60 * 1000);
+    setTimeout(runScan, 500);
+  });
+  return { runId };
+}
+
+// ---------- système (Mac / Windows / Linux) ----------
+function run(cmd, args, opts = {}) {
+  return new Promise((resolve, reject) => execFile(cmd, args, { timeout: 5 * 60 * 1000, windowsHide: true, ...opts }, (err, stdout) => err ? reject(err) : resolve(String(stdout).trim())));
+}
+async function pickFolder() {
+  if (IS_MAC) return (await osa(['tell application "System Events" to activate', 'POSIX path of (choose folder with prompt "Choisis le dossier du projet")'])).replace(/\/$/, '');
+  if (IS_WIN) return run('powershell.exe', ['-NoProfile', '-STA', '-Command',
+    "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description = 'Choisis le dossier du projet'; " +
+    "$w = New-Object System.Windows.Forms.Form; $w.TopMost = $true; if ($f.ShowDialog($w) -eq 'OK') { [Console]::OutputEncoding = [Text.Encoding]::UTF8; $f.SelectedPath }"]);
+  return run('zenity', ['--file-selection', '--directory', '--title=Choisis le dossier du projet']);
+}
+async function openTerminal(cwd, id) {
+  const resume = id ? ['--resume', id] : [];
+  if (IS_MAC) return osa([
+    'on run argv',
+    'set cmd to "cd " & quoted form of item 1 of argv & " && claude"',
+    'if item 2 of argv is not "" then set cmd to cmd & " --resume " & item 2 of argv',
+    'tell application "Terminal"', 'activate', 'do script cmd', 'end tell',
+    'end run',
+  ], [cwd, id || '']);
+  // Windows : une nouvelle fenêtre de commande ouverte dans le dossier (id déjà vérifié : un UUID)
+  if (IS_WIN) { spawn('cmd.exe', ['/k', ['claude', ...resume].join(' ')], { cwd, detached: true, stdio: 'ignore' }).unref(); return; }
+  spawn('x-terminal-emulator', ['-e', 'claude', ...resume], { cwd, detached: true, stdio: 'ignore' }).unref();
+}
+function reveal(target) {
+  const [cmd, args] = IS_MAC ? ['open', [target]] : IS_WIN ? ['explorer.exe', [target]] : ['xdg-open', [target]];
+  spawn(cmd, args, { detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
+}
+function osa(lines, args = []) {
+  return new Promise((resolve, reject) => {
+    const a = []; for (const l of lines) a.push('-e', l);
+    execFile('osascript', [...a, ...args], { timeout: 5 * 60 * 1000 }, (err, stdout) => err ? reject(err) : resolve(stdout.trim()));
+  });
+}
+
+// ---------- HTTP ----------
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.svg': 'image/svg+xml' };
+
+function send(res, code, body, type = 'application/json; charset=utf-8') {
+  res.writeHead(code, { 'Content-Type': type, 'Cache-Control': 'no-store' });
+  res.end(typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body));
+}
+async function body(req) {
+  let b = ''; for await (const c of req) { b += c; if (b.length > 2e6) throw new Error('trop gros'); }
+  return b ? JSON.parse(b) : {};
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const host = (req.headers.host || '').split(':')[0];
+    if (host !== 'localhost' && host !== '127.0.0.1') return send(res, 403, { error: 'Hôte refusé' });
+    const url = new URL(req.url, `http://localhost:${PORT}`);
+    const p = url.pathname;
+
+    if (p === '/ping') return send(res, 200, { app: 'claude-pilot' });
+    if (!p.startsWith('/api/')) {
+      let file = p === '/' ? '/index.html' : p;
+      file = path.normalize(path.join(PUBLIC, file));
+      if (!file.startsWith(PUBLIC)) return send(res, 403, 'Non');
+      try {
+        let buf = await fsp.readFile(file);
+        if (file.endsWith('index.html')) buf = buf.toString().replace('__TOKEN__', TOKEN).replace('__USER__', USER_FIRST.replace(/[^\p{L} '-]/gu, '')).replace('__OS__', IS_WIN ? 'win' : IS_MAC ? 'mac' : 'linux');
+        return send(res, 200, buf, MIME[path.extname(file)] || 'application/octet-stream');
+      } catch { return send(res, 404, 'Introuvable', 'text/plain'); }
+    }
+
+    // Jeton obligatoire : un autre site ouvert dans ton navigateur ne peut pas piloter Claude.
+    const tok = req.headers['x-pilot-token'] || url.searchParams.get('t');
+    if (tok !== TOKEN) return send(res, 401, { error: 'Jeton invalide — recharge la page' });
+
+    if (p === '/api/sessions' && req.method === 'GET') {
+      if (!scan.running) runScan();
+      readDesktopRecords();
+      return send(res, 200, { sessions: buildSessions(), scan, recentFolders, quota: readQuota().latest, bin: CLAUDE_BIN });
+    }
+    let m;
+    if ((m = p.match(/^\/api\/session\/([0-9a-f-]{36})\/messages$/))) {
+      return send(res, 200, { messages: await readMessages(m[1]) });
+    }
+    if (p === '/api/quota') return send(res, 200, readQuota());
+    if (p === '/api/claudemd') return send(res, 200, { files: claudeMdAudit(url.searchParams.get('cwd') || '') });
+    if (p === '/api/state' && req.method === 'GET') return send(res, 200, state);
+    if (p === '/api/state' && req.method === 'POST') {
+      const b = await body(req);
+      for (const k of Object.keys(defaultState)) if (k in b) state[k] = b[k];
+      saveState(); return send(res, 200, state);
+    }
+    if (p === '/api/pin' && req.method === 'POST') {
+      const { id, pinned } = await body(req);
+      if (!UUID.test(id)) return send(res, 400, { error: 'id' });
+      state.pins = state.pins.filter(x => x !== id);
+      state.unpins = (state.unpins || []).filter(x => x !== id);
+      if (pinned) state.pins.unshift(id); else state.unpins.push(id);
+      saveState(); return send(res, 200, { pins: state.pins });
+    }
+    if (p === '/api/rename' && req.method === 'POST') {
+      const { id, title } = await body(req);
+      if (!UUID.test(id)) return send(res, 400, { error: 'id' });
+      state.titles = { ...(state.titles || {}) };
+      const t = String(title || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+      if (t) state.titles[id] = t; else delete state.titles[id];
+      saveState(); return send(res, 200, { ok: true });
+    }
+    if (p === '/api/run' && req.method === 'POST') {
+      const b = await body(req);
+      try { return send(res, 200, startRun(b)); } catch (e) { return send(res, 400, { error: e.message }); }
+    }
+    if ((m = p.match(/^\/api\/run\/([0-9a-f-]{36})\/events$/))) {
+      const run = runs.get(m[1]);
+      if (!run) return send(res, 404, { error: 'run' });
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
+      for (const ev of run.events) res.write(`data: ${JSON.stringify(ev)}\n\n`);
+      if (run.ended) return res.end();
+      run.clients.add(res); req.on('close', () => run.clients.delete(res));
+      return;
+    }
+    if ((m = p.match(/^\/api\/run\/([0-9a-f-]{36})\/stop$/)) && req.method === 'POST') {
+      const run = runs.get(m[1]); if (run && !run.ended) run.proc.kill('SIGINT');
+      return send(res, 200, { ok: true });
+    }
+    if (p === '/api/runs') {
+      return send(res, 200, { runs: [...runs.entries()].filter(([, r]) => !r.ended).map(([runId, r]) => ({ runId, sessionId: r.sessionId, cwd: r.cwd })) });
+    }
+    if (p === '/api/pick-folder' && req.method === 'POST') {
+      try { const out = await pickFolder(); return send(res, 200, { path: out || null }); } catch { return send(res, 200, { path: null }); }
+    }
+    if (p === '/api/open-terminal' && req.method === 'POST') {
+      const { id, cwd } = await body(req);
+      if (id && !UUID.test(id)) return send(res, 400, { error: 'id' });
+      if (!cwd || !fs.existsSync(cwd)) return send(res, 400, { error: 'Dossier introuvable' });
+      try { await openTerminal(cwd, id); } catch (e) { return send(res, 500, { error: "Impossible d'ouvrir le terminal : " + e.message }); }
+      return send(res, 200, { ok: true });
+    }
+    if (p === '/api/reveal' && req.method === 'POST') {
+      const { cwd } = await body(req);
+      if (!cwd || !fs.existsSync(cwd)) return send(res, 400, { error: 'Dossier introuvable' });
+      reveal(cwd); return send(res, 200, { ok: true });
+    }
+    if (p === '/api/quit' && req.method === 'POST') {
+      send(res, 200, { ok: true });
+      for (const r of runs.values()) if (!r.ended) r.proc.kill();
+      setTimeout(() => process.exit(0), 200); return;
+    }
+    return send(res, 404, { error: 'Route inconnue' });
+  } catch (e) {
+    return send(res, 500, { error: e.message });
+  }
+});
+
+function openBrowser(u) {
+  const [cmd, args] = IS_MAC ? ['open', [u]] : IS_WIN ? ['rundll32', ['url.dll,FileProtocolHandler', u]] : ['xdg-open', [u]];
+  spawn(cmd, args, { detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
+}
+server.on('error', async err => {
+  // Déjà lancé ? On ouvre simplement la page existante.
+  if (err.code === 'EADDRINUSE') {
+    try {
+      const r = await fetch(`http://localhost:${PORT}/ping`);
+      if ((await r.json()).app === 'claude-pilot') { console.log('  Claude Pilot tourne déjà : ouverture de la page.'); if (OPEN_BROWSER) openBrowser(`http://localhost:${PORT}`); process.exit(0); }
+    } catch {}
+    console.error(`  Le port ${PORT} est déjà utilisé par un autre programme. Lance avec PORT=4848 par exemple.`);
+    process.exit(1);
+  }
+  throw err;
+});
+server.listen(PORT, '127.0.0.1', () => {
+  console.log(`\n  Claude Pilot est prêt : http://localhost:${PORT}\n  Claude Code utilisé : ${CLAUDE_BIN}\n  Données : ${DATA}\n`);
+  if (OPEN_BROWSER) openBrowser(`http://localhost:${PORT}`);
+  readDesktopRecords();
+  runScan();
+});
