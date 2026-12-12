@@ -558,7 +558,8 @@ function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name,
   }
   const runId = crypto.randomUUID();
   const [cmd, cmdArgs] = claudeCommand(args);
-  const proc = spawn(cmd, cmdArgs, { cwd, env: cleanEnv(), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+  // Groupe de processus à part (Mac/Linux) : un arrêt coupe aussi tout ce que Claude a lancé (commandes, Chrome…)
+  const proc = spawn(cmd, cmdArgs, { cwd, env: cleanEnv(), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: !IS_WIN });
   const run = { proc, events: [], clients: new Set(), sessionId: sessionId || null, ended: false, cwd };
   runs.set(runId, run);
   const emit = ev => {
@@ -597,15 +598,36 @@ function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name,
   let errBuf = '';
   proc.stderr.on('data', d => { errBuf += d.toString(); if (errBuf.length > 4000) errBuf = errBuf.slice(-4000); });
   proc.on('error', err => { emit({ k: 'error', text: 'Impossible de lancer Claude Code : ' + err.message }); });
-  proc.on('close', code => {
+  // Fin du travail : une seule fois, même si un sous-programme garde la sortie ouverte
+  run.finish = code => {
+    if (run.ended) return;
     if (code && errBuf.trim() && !run.stopped) emit({ k: 'error', text: errBuf.trim().slice(-1500) });
-    run.ended = true; run.endedAt = Date.now(); emit({ k: 'end', code });
+    run.ended = true; run.endedAt = Date.now(); clearTimeout(run.killTimer); emit({ k: 'end', code });
     for (const res of run.clients) res.end();
     run.clients.clear();
     setTimeout(() => runs.delete(runId), 10 * 60 * 1000);
     setTimeout(runScan, 500);
-  });
+  };
+  proc.on('close', code => run.finish(code));
+  // Claude est sorti mais un programme qu'il a lancé tient encore la sortie : on n'attend pas indéfiniment
+  proc.on('exit', code => setTimeout(() => { if (!run.ended) { killGroup(proc, 'SIGKILL'); proc.stdout.destroy(); proc.stderr.destroy(); run.finish(code); } }, 1500));
   return { runId };
+}
+
+// Arrêter un travail de Claude pour de bon : demande polie, puis de plus en plus ferme.
+function killGroup(proc, sig) {
+  if (!proc.pid) return;
+  if (IS_WIN) { if (sig === 'SIGINT') { try { proc.kill('SIGINT'); } catch {} } else spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => {}); return; }
+  try { process.kill(-proc.pid, sig); } catch { try { proc.kill(sig); } catch {} }
+}
+function stopRunProcess(run) {
+  if (!run || run.ended) return;
+  run.stopped = true;
+  killGroup(run.proc, 'SIGINT');
+  const steps = [[2500, 'SIGTERM'], [5000, 'SIGKILL']];
+  for (const [ms, sig] of steps) setTimeout(() => { if (!run.ended) killGroup(run.proc, sig); }, ms);
+  // dernier recours : on déclare le travail terminé pour que l'interface se débloque
+  run.killTimer = setTimeout(() => { if (!run.ended) { try { run.proc.stdout.destroy(); run.proc.stderr.destroy(); } catch {} run.finish(null); } }, 7000);
 }
 
 // ---------- système (Mac / Windows / Linux) ----------
@@ -730,7 +752,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if ((m = p.match(/^\/api\/run\/([0-9a-f-]{36})\/stop$/)) && req.method === 'POST') {
-      const run = runs.get(m[1]); if (run && !run.ended) { run.stopped = true; run.proc.kill('SIGINT'); }
+      stopRunProcess(runs.get(m[1]));
       return send(res, 200, { ok: true });
     }
     if (p === '/api/runs') {
@@ -813,7 +835,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === '/api/quit' && req.method === 'POST') {
       send(res, 200, { ok: true });
-      for (const r of runs.values()) if (!r.ended) r.proc.kill();
+      for (const r of runs.values()) if (!r.ended) killGroup(r.proc, 'SIGTERM');
       setTimeout(() => process.exit(0), 200); return;
     }
     return send(res, 404, { error: 'Route inconnue' });

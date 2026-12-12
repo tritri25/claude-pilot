@@ -520,7 +520,7 @@ async function sendNow() {
   const live = S.live.get(S.current || 'draft');
   if (!live?.running) return;
   toast('Claude s’arrête et prend ton message…');
-  await stopRun(); // à la fin du travail en cours, la file part aussitôt
+  await stopRun({ thenSendQueue: true }); // à la fin du travail en cours, la file part aussitôt
 }
 function follow(live, key) {
   const es = new EventSource(`/api/run/${live.runId}/events?t=${T}`);
@@ -544,7 +544,7 @@ function follow(live, key) {
       live.items.push({ role: 'result', text: `${(e.durationMs / 1000 || 0).toFixed(0)} s` });
     } else if (e.k === 'error') live.items.push({ role: 'error', text: e.text });
     else if (e.k === 'end') { live.running = false; live.thinking = false; es.close(); S.wasRunning.delete(live.sessionId);
-      if (live.queue?.length) {
+      if (live.queue?.length && (!live.stopping || live.sendQueueAfterStop)) {
         const q = live.queue.splice(0), last = q[q.length - 1];
         setTimeout(() => send(q.map(m => m.text).join('\n\n'), { sessionId: live.sessionId, cwd: live.cwd, model: last.model, effort: last.effort, attach: q.flatMap(m => m.attach || []), fromQueue: true }), 300);
       } else markDone(live.sessionId); setTimeout(loadSessions, 600); renderComposerState(); refreshDocsAfterRun(live); }
@@ -553,9 +553,23 @@ function follow(live, key) {
   };
   es.onerror = () => { if (!live.running) es.close(); };
 }
-async function stopRun() {
+// « Stop » : Claude s'arrête pour de bon (la file d'attente ne part pas).
+// « Envoyer maintenant » (sendNow) : Claude s'arrête puis reçoit aussitôt les messages en attente.
+async function stopRun({ thenSendQueue = false } = {}) {
   const live = S.live.get(S.current || 'draft');
-  if (live?.runId) await api(`/api/run/${live.runId}/stop`, {});
+  if (!live?.running) return;
+  live.stopping = true; live.sendQueueAfterStop = thenSendQueue;
+  if (!thenSendQueue && live.queue?.length) {
+    // on rend les messages en attente à la zone de saisie : rien n'est perdu, rien ne part tout seul
+    const back = live.queue.splice(0);
+    const ta = $('#prompt');
+    if (ta) { ta.value = [...back.map(m => m.text), ta.value].filter(Boolean).join('\n\n'); autoGrow(ta); }
+    S.attach.push(...back.flatMap(m => m.attach || []));
+    renderAttach?.();
+    toast('Claude s’arrête. Tes messages en attente sont revenus dans la zone de saisie.');
+  } else if (!thenSendQueue) toast('Claude s’arrête…');
+  renderComposerState();
+  if (live.runId) { try { await api(`/api/run/${live.runId}/stop`, {}); } catch (e) { toast(e.message); } }
 }
 
 // ================== Étapes de travail ==================
@@ -711,7 +725,8 @@ function renderPlan(live, items) {
 function renderComposerState() {
   const live = S.live.get(S.current || 'draft');
   const running = !!live?.running;
-  $('#stopBtn')?.classList.toggle('hidden', !running);
+  const stop = $('#stopBtn');
+  if (stop) { stop.classList.toggle('hidden', !running); stop.disabled = !!live?.stopping; stop.innerHTML = live?.stopping ? `<span class="spin dark"></span> Arrêt…` : `${ic('stop')} Stop`; }
   const sb = $('#sendBtn'); if (sb) { sb.disabled = false; sb.classList.toggle('queue', running); sb.title = running ? 'Claude travaille : ton message attendra qu’il ait fini' : ''; }
   renderQueue();
   renderSide();
