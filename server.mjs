@@ -326,6 +326,8 @@ function merge(id, f, c, d) {
     archived: !!d?.archived,
     // épinglée ici, ou étoilée dans l'app Claude (sauf si on l'a désépinglée ici)
     docsKey: sessionDocsKey(id), docsCount: docCounts.get(sessionDocsKey(id)) || 0,
+    running: [...runs.values()].some(r => !r.ended && r.sessionId === id)
+      || (!!f && Date.now() - f.mtimeMs < 30000 && ![...runs.values()].some(r => r.ended && r.sessionId === id && Date.now() - r.endedAt < 60000)),
     pinned: state.pins.includes(id) || (!!d?.starred && !(state.unpins || []).includes(id)),
     prompts: c?.prompts || 0, lastPrompt: c?.lastPrompt || '',
     ctx: c?.ctx || 0, compactions: c?.compactions || 0,
@@ -380,6 +382,7 @@ async function readMessages(id, limit = 400) {
 function toolItem(b) {
   const i = b.input || {};
   const it = { role: 'tool', name: b.name, summary: toolSummary(b.name, i) };
+  if (b.name === 'ExitPlanMode' && typeof i.plan === 'string') it.plan = i.plan.slice(0, 60000);
   if (typeof (i.file_path || i.notebook_path) === 'string') it.file = String(i.file_path || i.notebook_path).slice(0, 1000);
   if (i.description && b.name === 'Bash') it.desc = String(i.description).slice(0, 160);
   if (Array.isArray(i.todos)) it.todos = i.todos.slice(0, 30).map(t => ({ text: String(t.content || t.subject || '').slice(0, 200), active: String(t.activeForm || '').slice(0, 200), status: t.status }));
@@ -411,7 +414,7 @@ function claudeMdAudit(cwd) {
   return files.map(f => {
     try {
       const txt = fs.readFileSync(f.p, 'utf8');
-      return { label: f.label, path: f.p.replace(HOME, '~'), exists: true, lines: txt.split('\n').length, chars: txt.length, tokensEst: Math.round(txt.length / 3.6) };
+      return { label: f.label, path: f.p.replace(HOME, '~'), abs: f.p, exists: true, lines: txt.split('\n').length, chars: txt.length, tokensEst: Math.round(txt.length / 3.6) };
     } catch { return { label: f.label, path: f.p.replace(HOME, '~'), exists: false }; }
   });
 }
@@ -471,15 +474,30 @@ const VIEW_TYPES = {
   '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime', '.m4v': 'video/mp4', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav', '.ogg': 'audio/ogg',
   '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.otf': 'font/otf', '.json': 'application/json; charset=utf-8',
 };
+const PLANS = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(HOME, '.claude'), 'plans');
+function listPlans() {
+  return safeReaddir(PLANS).filter(f => f.endsWith('.md')).map(f => {
+    const p = path.join(PLANS, f);
+    try {
+      const st = fs.statSync(p), head = fs.readFileSync(p, 'utf8').slice(0, 4000);
+      const title = (/^#\s+(.+)$/m.exec(head)?.[1] || f.replace(/\.md$/, '').replace(/-/g, ' ')).slice(0, 140);
+      return { name: f, title, size: st.size, mtime: st.mtimeMs, path: p };
+    } catch { return null; }
+  }).filter(Boolean).sort((a, b) => b.mtime - a.mtime).slice(0, 100);
+}
 const TEXT_EXT = /^\.(md|markdown|txt|csv|tsv|log|py|ts|tsx|jsx|sh|zsh|yml|yaml|toml|xml|sql|rb|go|rs|java|kt|swift|c|cpp|h|php|ini|env\.example|srt|vtt)$/i;
 function viewableRoots() {
   const out = [];
-  for (const r of [DOCS, ...viewRoots]) { try { out.push(fs.realpathSync(r)); } catch {} }
+  for (const r of [DOCS, PLANS, ...viewRoots]) { try { out.push(fs.realpathSync(r)); } catch {} }
   return out;
 }
 function canView(file) {
   let real; try { real = fs.realpathSync(path.resolve(file)); } catch { return null; }
-  return viewableRoots().some(r => real === r || real.startsWith(r + path.sep)) ? real : null;
+  if (viewableRoots().some(r => real === r || real.startsWith(r + path.sep))) return real;
+  // CLAUDE.md global et fichiers mémoire de Claude Code (lecture seule)
+  try { if (real === fs.realpathSync(path.join(HOME, '.claude', 'CLAUDE.md'))) return real; } catch {}
+  try { const pr = fs.realpathSync(PROJECTS); if (real.startsWith(pr + path.sep) && real.includes(path.sep + 'memory' + path.sep) && real.endsWith('.md')) return real; } catch {}
+  return null;
 }
 function serveView(req, res, p) {
   const parts = p.split('/'); // ['', 'view', jeton, ...chemin]
@@ -579,7 +597,7 @@ function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name,
   proc.on('error', err => { emit({ k: 'error', text: 'Impossible de lancer Claude Code : ' + err.message }); });
   proc.on('close', code => {
     if (code && errBuf.trim()) emit({ k: 'error', text: errBuf.trim().slice(-1500) });
-    run.ended = true; emit({ k: 'end', code });
+    run.ended = true; run.endedAt = Date.now(); emit({ k: 'end', code });
     for (const res of run.clients) res.end();
     run.clients.clear();
     setTimeout(() => runs.delete(runId), 10 * 60 * 1000);
@@ -733,6 +751,7 @@ const server = http.createServer(async (req, res) => {
     }
     // ----- documents -----
     if (p === '/api/docs' && req.method === 'GET') return send(res, 200, { docs: listDocs(url.searchParams.get('key')), dir: docsDir(url.searchParams.get('key')) });
+    if (p === '/api/plans' && req.method === 'GET') return send(res, 200, { plans: listPlans() });
     if (p === '/api/docs/all' && req.method === 'GET') {
       const owner = new Map(Object.entries(state.docDirs || {}).map(([sid, k]) => [k, sid]));
       const groups = [];
