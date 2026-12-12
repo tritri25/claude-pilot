@@ -411,11 +411,14 @@ a.group-t:hover { color: var(--accent-dark); }
 .queued > .ic { width: 15px; height: 15px; flex: none; }
 .q-t { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* Envoyer pendant que Claude travaille : violet, reflet qui glisse et halo qui respire */
-#sendBtn.queue { position: relative; overflow: hidden; border-color: transparent; background: linear-gradient(110deg, #6D28D9, #8B5CF6 45%, #A78BFA 50%, #8B5CF6 55%, #6D28D9) 0 0 / 250% 100%; animation: send-shine 2.4s linear infinite, send-glow 2.4s ease-in-out infinite; }
+/* Le reflet part hors du bouton à gauche et ressort à droite : la boucle ne saute jamais */
+#sendBtn.queue { position: relative; overflow: hidden; border-color: transparent; background: linear-gradient(120deg, #6D28D9, #8B5CF6); animation: send-glow 2.4s ease-in-out infinite; }
+#sendBtn.queue::after { content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 45%; pointer-events: none;
+  background: linear-gradient(100deg, transparent, rgba(255, 255, 255, .38), transparent); transform: translateX(-120%) skewX(-18deg); animation: send-shine 2.4s ease-in-out infinite; }
 #sendBtn.queue:hover { filter: brightness(1.08); }
-@keyframes send-shine { to { background-position: -250% 0; } }
+@keyframes send-shine { 0% { transform: translateX(-120%) skewX(-18deg); } 55%, 100% { transform: translateX(260%) skewX(-18deg); } }
 @keyframes send-glow { 50% { box-shadow: 0 0 0 5px rgba(124, 58, 237, .16), 0 6px 18px rgba(124, 58, 237, .35); } }
-@media (prefers-reduced-motion: reduce) { #sendBtn.queue { animation: none; } }
+@media (prefers-reduced-motion: reduce) { #sendBtn.queue, #sendBtn.queue::after { animation: none; } #sendBtn.queue::after { display: none; } }
 
 .costs summary { list-style: none; } .costs summary::-webkit-details-marker { display: none; }
 .costs[open] summary .count { visibility: hidden; }
