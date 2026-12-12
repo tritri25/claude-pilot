@@ -276,6 +276,7 @@ function renderSide() {
     if (open) h += `<div class="folder-children">${k !== '__scratch' ? `<button class="link-btn" data-newin="${esc(f.cwd)}">+ Nouvelle session ici</button>` : ''}${f.items.map(convHTML).join('')}</div>`;
   }
   $('#sideList').innerHTML = h;
+  glide($('#sideList'), $('#sideList .conv.active'), 'conv');
   const sc = S.scan;
   $('#scanInfo').textContent = sc.running && sc.total > 5 ? `Lecture de l'historique… ${sc.done}/${sc.total}` : '';
 }
@@ -288,6 +289,24 @@ function quotaPill() {
 }
 function renderQuota() { $$('[data-quota]').forEach(el => { el.innerHTML = quotaPill(); }); }
 
+// Pastille qui glisse jusqu'à l'élément actif du menu (section ou conversation).
+// La liste des conversations est souvent redessinée : on repart de la dernière position connue.
+const glidePos = {};
+function glide(box, target, key) {
+  if (!box) return;
+  let pill = box.querySelector(':scope > .glide');
+  const fresh = !pill;
+  if (fresh) { pill = document.createElement('div'); pill.className = 'glide'; box.prepend(pill); }
+  if (!target) { pill.style.opacity = '0'; glidePos[key] = null; return; }
+  const pos = { y: target.offsetTop, x: target.offsetLeft, w: target.offsetWidth, h: target.offsetHeight };
+  const prev = glidePos[key];
+  const place = (p, o) => Object.assign(pill.style, { transform: `translateY(${p.y}px)`, left: p.x + 'px', width: p.w + 'px', height: p.h + 'px', opacity: o });
+  if (fresh || !prev) { pill.style.transition = 'none'; place(prev || pos, prev ? 1 : 0); void pill.offsetHeight; pill.style.transition = ''; }
+  place(pos, 1);
+  if (prev && (prev.y !== pos.y)) { target.classList.remove('pop'); void target.offsetWidth; target.classList.add('pop'); }
+  glidePos[key] = pos;
+}
+
 // ================== Navigation ==================
 function show(view) {
   S.view = view;
@@ -296,6 +315,7 @@ function show(view) {
   if (view !== 'home') $('#view-home').innerHTML = '';
   if (view !== 'session') $('#view-session').innerHTML = '';
   $$('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === view));
+  glide($('.nav'), $('.nav-item.active'), 'nav');
   if (view === 'home') { S.current = null; renderHome(); }
   if (view === 'track') renderTrack();
   if (view === 'library') renderLibrary();
