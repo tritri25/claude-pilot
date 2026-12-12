@@ -199,16 +199,7 @@ function knownFolders() {
 }
 
 // ================== Pilo, la mascotte (lunettes d'aviateur) ==================
-const PILO = `<svg class="pilo" viewBox="0 0 64 64" aria-hidden="true">
-  <rect x="10" y="16" width="44" height="42" rx="19" fill="#7C3AED"/>
-  <path d="M12 27h40" stroke="#18181B" stroke-width="4"/>
-  <circle cx="24" cy="24" r="7" fill="#EDE9FE" stroke="#18181B" stroke-width="3"/>
-  <circle cx="40" cy="24" r="7" fill="#EDE9FE" stroke="#18181B" stroke-width="3"/>
-  <circle cx="21.5" cy="21.5" r="1.8" fill="#fff"/><circle cx="37.5" cy="21.5" r="1.8" fill="#fff"/>
-  <circle class="eye" cx="25" cy="40" r="3" fill="#18181B"/><circle class="eye" cx="39" cy="40" r="3" fill="#18181B"/>
-  <circle cx="18.5" cy="46" r="3" fill="#A78BFA"/><circle cx="45.5" cy="46" r="3" fill="#A78BFA"/>
-  <path d="M28 47q4 3.2 8 0" fill="none" stroke="#18181B" stroke-width="2.5" stroke-linecap="round"/>
-</svg>`;
+const PILO = `<img class="pilo" src="/pilo.png" alt="" aria-hidden="true">`;
 
 // ================== Icônes (trait fin) ==================
 const ICONS = {

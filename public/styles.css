@@ -60,7 +60,7 @@ code { font-family: var(--mono); font-size: .88em; background: var(--hover); bor
 .s-head .rename-input { font-size: 17px; font-weight: 600; }
 .side-label .ic { width: 13px; height: 13px; transition: transform .15s; }
 .side-label .ic.rot { transform: rotate(90deg); }
-.pilo { width: 22px; height: 22px; flex: none; }
+.pilo { width: 22px; height: 22px; flex: none; object-fit: contain; }
 .big-pilo { width: 84px; height: 84px; display: block; margin: 0 auto 14px; }
 .bob { animation: bob 1.1s ease-in-out infinite; }
 @keyframes bob { 50% { transform: translateY(-3px) rotate(-5deg); } }
