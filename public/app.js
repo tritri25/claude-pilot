@@ -458,7 +458,8 @@ function toggleDictation() {
     else if (e.error !== 'aborted' && e.error !== 'no-speech') toast('Dictée interrompue (' + e.error + ')');
   };
   rec.onend = () => { rec = null; $('#micBtn')?.classList.remove('rec'); $('#prompt')?.focus(); };
-  try { rec.start(); $('#micBtn')?.classList.add('rec'); toast('Je t’écoute… clique à nouveau sur le micro pour arrêter'); } catch { rec = null; }
+  // le micro rouge qui pulse suffit à montrer que la dictée écoute
+  try { rec.start(); $('#micBtn')?.classList.add('rec'); } catch { rec = null; }
 }
 function autoGrow(ta) { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 260) + 'px'; }
 
