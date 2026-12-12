@@ -399,5 +399,16 @@ a.group-t:hover { color: var(--accent-dark); }
 .viewer-back.full .viewer { width: 100%; height: 100%; border-radius: 0; box-shadow: none; }
 .viewer-back.full .md-view { max-width: 920px; font-size: 16.5px; padding: 48px 56px; }
 
+/* ---------- Modèles rapides et file d'attente ---------- */
+.quick { display: inline-flex; background: var(--hover); border-radius: 99px; padding: 3px; gap: 2px; }
+.q-btn { border: 0; background: transparent; border-radius: 99px; padding: 4px 12px; font-size: 13px; color: var(--muted); cursor: pointer; }
+.q-btn:hover { color: var(--ink); }
+.q-btn.on { background: var(--accent); color: #fff; font-weight: 600; }
+.queue-box { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
+.queued { display: flex; align-items: center; gap: 10px; background: #FFF7ED; border: 1px solid #FED7AA; border-radius: var(--r-md); padding: 7px 8px 7px 12px; font-size: 13.5px; color: #9A3412; }
+.queued > .ic { width: 15px; height: 15px; flex: none; }
+.q-t { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#sendBtn.queue { background: #F97316; border-color: #F97316; }
+
 @media (max-width: 1100px) { .grid2 { grid-template-columns: 1fr; } .page { padding: 32px 24px 48px; } }
 @media (max-width: 760px) { .app { grid-template-columns: 1fr; } .side { display: none; } h1 { font-size: 34px; } }

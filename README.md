@@ -8,6 +8,8 @@ Un tableau de bord pour piloter **Claude Code** sans gaspiller ton quota. Il tou
 - **Discuter avec Claude** directement depuis le tableau de bord, en voyant ses étapes en direct : son plan, les fichiers qu'il lit et ceux qu'il modifie.
 - **Des documents rangés avec chaque conversation** : briefs, captures, PDF… Tu les ajoutes par glisser-déposer, tu les joins à un message pour que Claude les lise, et tu les retrouves tous dans la page Documents.
 - **Tu vois qui travaille** : dans le menu, une conversation passe en orange pendant que Claude travaille et en vert quand il a fini.
+- **Écrire pendant que Claude travaille** : ton message attend son tour, ou part tout de suite avec « Envoyer maintenant ».
+- **Modèle en un clic** : Haiku, Sonnet ou Opus directement dans la zone de saisie.
 - **Parler à Claude** : bouton micro pour dicter ta demande au lieu de la taper.
 - **Une visionneuse intégrée** : pages HTML, PDF, images, vidéos, Markdown et textes s'affichent directement, en plein écran si tu veux, y compris les plans de Claude et tes fichiers CLAUDE.md. Les fichiers créés par Claude sont cliquables dans la conversation.
 - **Le bon modèle pour chaque tâche** : tu décris ta demande, Claude Pilot choisit le modèle et l'effort selon ton profil (Économie, Équilibré, Qualité). Tout le développement passe par Opus, l'écriture par Sonnet, les petites tâches par Haiku.

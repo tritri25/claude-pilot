@@ -337,13 +337,15 @@ function folderSelectHTML(current) {
 function composerHTML({ withFolder, placeholder, sendLabel }) {
   const c = S.composer;
   return `<div class="composer" id="composer">
+    <div class="queue-box hidden" id="queueBox"></div>
     <div class="attach-row hidden" id="attachRow"></div>
     <textarea id="prompt" placeholder="${esc(placeholder)}"></textarea>
     <div class="bar">
       <label class="cfg-btn" title="Joindre un document">${ic('clip')}<input type="file" multiple hidden id="attachInput"></label>
       <button class="cfg-btn" id="micBtn" title="Parler à Claude (dictée)">${ic('mic')}</button>
       ${withFolder ? folderSelectHTML(S.draftCwd) : ''}
-      <button class="cfg-btn${c.open ? ' open' : ''}" id="cfgBtn" title="Modèle, effort et permissions">${ic('tune')}<span id="cfgLabel"></span></button>
+      <span class="quick" id="quickModels">${QUICK.map(([m, e, l]) => `<button class="q-btn" data-quick="${m}|${e}" title="${MODEL_NAMES[m]}, effort ${EFFORTS[e].toLowerCase()}">${l}</button>`).join('')}</span>
+      <button class="cfg-btn${c.open ? ' open' : ''}" id="cfgBtn" title="Tous les réglages : modèle, effort, permissions">${ic('tune')}<span id="cfgLabel"></span></button>
       <span class="grow"></span>
       <button class="btn btn-dark btn-sm hidden" id="stopBtn">${ic('stop')} Stop</button>
       <button class="btn btn-primary" id="sendBtn">${esc(sendLabel)} ${ic('arrow')}</button>
@@ -361,7 +363,17 @@ function composerHTML({ withFolder, placeholder, sendLabel }) {
   </div>
   <div class="warn-line hidden" id="warnLine" style="margin-top:10px"></div>`;
 }
+// Trois choix en un clic : Haiku effort moyen, Sonnet effort élevé, Opus effort élevé (re-cliquer = retour en Auto)
+const QUICK = [['haiku', 'medium', 'Haiku'], ['sonnet', 'high', 'Sonnet'], ['opus', 'high', 'Opus']];
+function setQuick(v) {
+  const [m, e] = v.split('|');
+  const on = S.composer.model === m && S.composer.effort === e;
+  S.composer.model = on ? '' : m; S.composer.effort = on ? '' : e;
+  const ms = $('#modelSel'), es = $('#effortSel'); if (ms) ms.value = S.composer.model; if (es) es.value = S.composer.effort;
+  updateReco();
+}
 function updateReco() {
+  $$('#quickModels .q-btn').forEach(b => b.classList.toggle('on', b.dataset.quick === `${S.composer.model}|${S.composer.effort}`));
   const lab = $('#cfgLabel'); if (!lab) return;
   const text = $('#prompt')?.value || '';
   const r = recoFor(text);
@@ -431,37 +443,67 @@ function toggleDictation() {
 function autoGrow(ta) { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 260) + 'px'; }
 
 // ================== Envoi / exécution ==================
-async function send(forcedPrompt) {
-  const ta = $('#prompt');
+// opt : sessionId (envoyer dans une autre conversation que celle affichée), cwd, model, effort, attach, fromQueue
+async function send(forcedPrompt, opt = {}) {
+  const sid = 'sessionId' in opt ? opt.sessionId : S.current;
+  const viewing = sid === S.current;
+  const ta = viewing ? $('#prompt') : null;
   const text = forcedPrompt ?? ta?.value.trim();
   if (!text) return;
-  const sess = S.current ? byId(S.current) : null;
-  const cwd = sess ? sess.cwd : S.draftCwd;
+  const key = sid || 'draft';
+  const prev = S.live.get(key);
+  const sess = sid ? byId(sid) : null;
+  const cwd = opt.cwd || sess?.cwd || prev?.cwd || S.draftCwd;
   if (!cwd) { toast("Choisis d'abord un dossier"); return; }
-  if (S.current && S.live.get(S.current)?.running) { toast('Claude travaille encore sur cette session'); return; }
-  const r = forcedPrompt ? null : recoFor(text);
-  const model = S.composer.model || r?.model || '';
-  const effort = S.composer.effort || r?.effort || '';
+  // Claude travaille encore : le message attend son tour (ou part tout de suite avec « Envoyer maintenant »)
+  if (prev?.running && !opt.fromQueue) {
+    prev.queue = prev.queue || [];
+    prev.queue.push({ text, model: S.composer.model, effort: S.composer.effort, attach: S.attach.splice(0) });
+    if (ta) { ta.value = ''; autoGrow(ta); }
+    renderAttach(); renderQueue();
+    toast('Message en attente : il partira dès que Claude aura fini');
+    return;
+  }
+  const r = forcedPrompt && !opt.fromQueue ? null : recoFor(text);
+  const model = opt.model || S.composer.model || r?.model || '';
+  const effort = opt.effort || S.composer.effort || r?.effort || '';
   const isSlash = text.startsWith('/');
-  const att = isSlash ? [] : S.attach.splice(0);
+  const att = isSlash ? [] : (opt.attach || (viewing ? S.attach.splice(0) : []));
   let prompt = !isSlash && S.composer.scope ? text + SCOPE_TEXT : text;
   if (att.length) prompt += '\n\nDocuments joints (lis-les si c’est utile pour la tâche) :\n' + att.map(a => '- ' + a.path).join('\n');
-  const docsKey = currentDocsKey();
+  const docsKey = sess?.docsKey || (viewing ? currentDocsKey() : undefined);
   renderAttach();
-  if (ta && !forcedPrompt) { ta.value = ''; autoGrow(ta); }
-  if (!S.current) { S.state.lastCwd = cwd; api('/api/state', { lastCwd: cwd }); }
-  const key = S.current || 'draft';
-  const live = { startedAt: Date.now(), running: true, thinking: true, items: [{ role: 'user', text: text + (att.length ? '\n📎 ' + att.map(a => a.name).join(', ') : '') }], runId: null, sessionId: S.current };
+  if (ta && forcedPrompt == null) { ta.value = ''; autoGrow(ta); }
+  if (!sid) { S.state.lastCwd = cwd; api('/api/state', { lastCwd: cwd }); }
+  // on garde à l'écran ce qui a déjà été échangé pendant cette visite
+  const userItem = { role: 'user', text: text + (att.length ? '\n📎 ' + att.map(a => a.name).join(', ') : '') };
+  const live = { startedAt: Date.now(), running: true, thinking: true, items: [...(prev?.items || []), userItem], runId: null, sessionId: sid, cwd };
   S.live.set(key, live);
-  if (S.view !== 'session') { S.draftCwd = cwd; show('session'); renderSessionView(); }
-  renderMsgs(true); renderComposerState();
+  if (viewing && S.view !== 'session') { S.draftCwd = cwd; show('session'); renderSessionView(); }
+  if (viewing) { renderMsgs(true); renderComposerState(); } else renderSide();
   try {
-    const j = await api('/api/run', { sessionId: S.current, cwd, prompt, model: isSlash ? '' : model, effort: isSlash ? '' : effort, permissionMode: S.state.permissionMode, name: S.current ? undefined : text.slice(0, 60), docsKey });
+    const j = await api('/api/run', { sessionId: sid, cwd, prompt, model: isSlash ? '' : model, effort: isSlash ? '' : effort, permissionMode: S.state.permissionMode, name: sid ? undefined : text.slice(0, 60), docsKey });
     live.runId = j.runId;
     follow(live, key);
   } catch (e) {
-    live.running = false; live.items.push({ role: 'error', text: e.message }); renderMsgs(true); renderComposerState();
+    live.running = false; live.items.push({ role: 'error', text: e.message }); if (viewing) { renderMsgs(true); renderComposerState(); }
   }
+}
+// File d'attente : messages écrits pendant que Claude travaille
+function renderQueue() {
+  const box = $('#queueBox'); if (!box) return;
+  const live = S.live.get(S.current || 'draft');
+  const q = live?.running ? (live.queue || []) : [];
+  box.classList.toggle('hidden', !q.length);
+  box.innerHTML = q.map((m, i) => `<div class="queued">${ic('chat')}<span class="q-t">${esc(m.text)}</span>
+    <button class="btn btn-sm btn-primary" data-qnow="${i}" title="Interrompt Claude et lui envoie ce message tout de suite">Envoyer maintenant</button>
+    <button class="icon-btn" data-qdel="${i}" title="Retirer">${ic('x')}</button></div>`).join('');
+}
+async function sendNow() {
+  const live = S.live.get(S.current || 'draft');
+  if (!live?.running) return;
+  toast('Claude s’arrête et prend ton message…');
+  await stopRun(); // à la fin du travail en cours, la file part aussitôt
 }
 function follow(live, key) {
   const es = new EventSource(`/api/run/${live.runId}/events?t=${T}`);
@@ -483,7 +525,11 @@ function follow(live, key) {
       if (e.isError) live.items.push({ role: 'error', text: e.authError ? "Claude Code n'est pas connecté sur ce Mac (jeton expiré).\nOuvre un terminal, tape : claude   puis /login, et réessaie." : (e.text || 'Erreur') });
       live.items.push({ role: 'result', text: `${(e.durationMs / 1000 || 0).toFixed(0)} s${e.cost != null ? ' · ' + fmtCost(e.cost) + ' (équiv. API)' : ''}` });
     } else if (e.k === 'error') live.items.push({ role: 'error', text: e.text });
-    else if (e.k === 'end') { live.running = false; live.thinking = false; es.close(); markDone(live.sessionId); S.wasRunning.delete(live.sessionId); setTimeout(loadSessions, 600); renderComposerState(); refreshDocsAfterRun(live); }
+    else if (e.k === 'end') { live.running = false; live.thinking = false; es.close(); S.wasRunning.delete(live.sessionId);
+      if (live.queue?.length) {
+        const q = live.queue.splice(0), last = q[q.length - 1];
+        setTimeout(() => send(q.map(m => m.text).join('\n\n'), { sessionId: live.sessionId, cwd: live.cwd, model: last.model, effort: last.effort, attach: q.flatMap(m => m.attach || []), fromQueue: true }), 300);
+      } else markDone(live.sessionId); setTimeout(loadSessions, 600); renderComposerState(); refreshDocsAfterRun(live); }
     const showing = (S.current && S.current === live.sessionId) || (!S.current && key === 'draft');
     if (showing && S.view === 'session') renderMsgs();
   };
@@ -630,7 +676,8 @@ function renderComposerState() {
   const live = S.live.get(S.current || 'draft');
   const running = !!live?.running;
   $('#stopBtn')?.classList.toggle('hidden', !running);
-  const sb = $('#sendBtn'); if (sb) sb.disabled = running;
+  const sb = $('#sendBtn'); if (sb) { sb.disabled = false; sb.classList.toggle('queue', running); sb.title = running ? 'Claude travaille : ton message attendra qu’il ait fini' : ''; }
+  renderQueue();
   renderSide();
 }
 
@@ -1159,6 +1206,9 @@ function startRename(id, el) {
 // ================== Évènements globaux ==================
 document.addEventListener('click', e => {
   if (e.target.closest('.rename-input')) return;
+  const qk = e.target.closest('[data-quick]'); if (qk) { setQuick(qk.dataset.quick); return; }
+  const qn = e.target.closest('[data-qnow]'); if (qn) { sendNow(); return; }
+  const qd = e.target.closest('[data-qdel]'); if (qd) { const l = S.live.get(S.current || 'draft'); l?.queue?.splice(+qd.dataset.qdel, 1); renderQueue(); return; }
   const pl = e.target.closest('[data-plan]'); if (pl) { openViewer('', { text: S.planTexts[+pl.dataset.plan] || '', name: 'Plan de Claude', sub: 'Proposé en mode plan' }); return; }
   const vw = e.target.closest('[data-file]'); if (vw) { e.preventDefault(); openViewer(vw.dataset.file); return; }
   const cp = e.target.closest('[data-copy]'); if (cp) { copy(cp.dataset.copy); return; }
