@@ -92,7 +92,7 @@ const S = {
   messages: new Map(), live: new Map(), // sessionId|'draft' -> live run
   composer: { task: null, model: '', effort: '', scope: true, open: false },
   openSteps: new Set(), showFolders: false,
-  docs: new Map(), attach: [], uploaded: new Set(), wasRunning: new Set(), done: loadDone(), planTexts: [], draftDocsKey: null, docsOpen: false, allDocs: null,
+  ctxHidden: new Set(), docs: new Map(), attach: [], uploaded: new Set(), wasRunning: new Set(), done: loadDone(), planTexts: [], draftDocsKey: null, docsOpen: false, allDocs: null,
 };
 
 // Conversations terminées que tu n'as pas encore rouvertes (gardé dans ce navigateur)
@@ -643,10 +643,18 @@ function renderSessionHead() {
   const lvl = ctxLevel(s.ctx);
   if (lvl === 'ok') { $('#ctxBar').innerHTML = ''; return; }
   const msg = lvl === 'warn' ? `Contexte de ${fmtK(s.ctx)} tokens : chaque message renvoie tout l’historique.` : `Contexte lourd (${fmtK(s.ctx)} tokens) : chaque message coûte cher.`;
+  // repliée : une simple pastille pour la rouvrir (mémorisé pour cette conversation)
+  if (S.ctxHidden.has(s.id)) {
+    $('#ctxBar').innerHTML = `<div class="ctx-mini"><button class="chip ${lvl === 'bad' ? 'red' : 'accent'}" data-act="ctxshow">🧠 Contexte ${fmtK(s.ctx)} · voir</button></div>`;
+    $('#ctxBar [data-act="ctxshow"]').onclick = () => { S.ctxHidden.delete(s.id); renderSessionHead(); };
+    return;
+  }
   $('#ctxBar').innerHTML = `<div class="ctx-bar ${lvl}"><span class="grow">${msg}</span>
-    <button class="btn btn-sm btn-primary" data-act="compact">Compacter</button><button class="btn btn-sm" data-act="clear">Repartir à neuf</button></div>`;
+    <button class="btn btn-sm btn-primary" data-act="compact">Compacter</button><button class="btn btn-sm" data-act="clear">Repartir à neuf</button>
+    <button class="icon-btn" data-act="ctxhide" title="Masquer">${ic('x')}</button></div>`;
   $('#ctxBar [data-act="compact"]').onclick = () => send('/compact garde les décisions prises, les fichiers modifiés et ce qui reste à faire');
   $('#ctxBar [data-act="clear"]').onclick = () => newSession(s.scratch ? '' : s.cwd);
+  $('#ctxBar [data-act="ctxhide"]').onclick = () => { S.ctxHidden.add(s.id); renderSessionHead(); };
 }
 function msgHTML(m) {
   if (m.role === 'user') {
