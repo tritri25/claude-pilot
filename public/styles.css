@@ -382,7 +382,7 @@ a.group-t:hover { color: var(--accent-dark); }
 .doc-txt { cursor: pointer; }
 
 /* ---------- État des conversations : orange en cours, vert terminé ---------- */
-.conv.is-working { background: #FFF7ED; box-shadow: inset 3px 0 0 #F97316; }
+.conv.is-working { background: #FFF7ED; }
 .conv.is-working .conv-title { color: #C2410C; font-weight: 600; }
 .conv.is-working .conv-meta { color: #EA580C; }
 .conv.is-done { background: #F0FDF4; box-shadow: inset 3px 0 0 #22C55E; }
@@ -408,7 +408,12 @@ a.group-t:hover { color: var(--accent-dark); }
 .queued { display: flex; align-items: center; gap: 10px; background: #FFF7ED; border: 1px solid #FED7AA; border-radius: var(--r-md); padding: 7px 8px 7px 12px; font-size: 13.5px; color: #9A3412; }
 .queued > .ic { width: 15px; height: 15px; flex: none; }
 .q-t { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#sendBtn.queue { background: #F97316; border-color: #F97316; }
+/* Envoyer pendant que Claude travaille : violet, reflet qui glisse et halo qui respire */
+#sendBtn.queue { position: relative; overflow: hidden; border-color: transparent; background: linear-gradient(110deg, #6D28D9, #8B5CF6 45%, #A78BFA 50%, #8B5CF6 55%, #6D28D9) 0 0 / 250% 100%; animation: send-shine 2.4s linear infinite, send-glow 2.4s ease-in-out infinite; }
+#sendBtn.queue:hover { filter: brightness(1.08); }
+@keyframes send-shine { to { background-position: -250% 0; } }
+@keyframes send-glow { 50% { box-shadow: 0 0 0 5px rgba(124, 58, 237, .16), 0 6px 18px rgba(124, 58, 237, .35); } }
+@media (prefers-reduced-motion: reduce) { #sendBtn.queue { animation: none; } }
 
 .costs summary { list-style: none; } .costs summary::-webkit-details-marker { display: none; }
 .costs[open] summary .count { visibility: hidden; }
