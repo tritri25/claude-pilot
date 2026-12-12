@@ -92,7 +92,7 @@ const S = {
   messages: new Map(), live: new Map(), // sessionId|'draft' -> live run
   composer: { task: null, model: '', effort: '', scope: true, open: false },
   openSteps: new Set(), showFolders: false,
-  ctxHidden: new Set(), docs: new Map(), attach: [], uploaded: new Set(), wasRunning: new Set(), done: loadDone(), planTexts: [], draftDocsKey: null, docsOpen: false, allDocs: null,
+  docs: new Map(), attach: [], uploaded: new Set(), wasRunning: new Set(), done: loadDone(), planTexts: [], draftDocsKey: null, docsOpen: false, allDocs: null,
 };
 
 // Conversations terminées que tu n'as pas encore rouvertes (gardé dans ce navigateur)
@@ -629,32 +629,30 @@ function renderSessionHead() {
     $('#ctxBar').innerHTML = ''; return;
   }
   const meta = [s.scratch ? 'Sans dossier' : s.folder, s.model && shortModel(s.model), `${s.prompts} message${s.prompts > 1 ? 's' : ''}`].filter(Boolean).join(' · ');
+  const lvl = ctxLevel(s.ctx);
   head.innerHTML = `
     <div class="txt"><div class="t">${esc(s.title)}</div><div class="s" title="${esc(s.cwd)}">${esc(meta)}</div></div>
     <button class="icon-btn" data-rename="${s.id}" title="Renommer">${ic('pencil')}</button>
     <button class="btn btn-sm" id="docsBtn" data-act="docs"></button>
     <button class="icon-btn${s.pinned ? ' on' : ''}" data-act="pin" title="${s.pinned ? 'Désépingler' : 'Épingler'}">${ic('star')}</button>
     ${!s.scratch ? `<button class="btn btn-sm" data-act="finder">${ic('folder')} ${window.PILOT_OS === 'win' ? 'Explorateur' : window.PILOT_OS === 'mac' ? 'Finder' : 'Dossier'}</button>` : ''}
-    <button class="btn btn-sm" data-act="term">${ic('terminal')} Terminal</button>`;
+    <div class="ctx-wrap"><button class="btn btn-sm ctx-btn" data-act="ctx" title="Taille de la conversation et actions"><span class="ctx-dot ${lvl}"></span>Contexte ${fmtK(s.ctx)}</button>
+      <div class="ctx-pop hidden" id="ctxPop">
+        <div class="ctx-pop-t"><span class="ctx-dot ${lvl}"></span>${lvl === 'ok' ? 'Conversation légère' : lvl === 'warn' ? 'Conversation qui grossit' : 'Conversation lourde'}</div>
+        <p>${fmtK(s.ctx)} tokens relus à chaque message.${lvl === 'ok' ? ' Tout va bien, tu peux continuer ici.' : ' Compacter garde l’essentiel et allège les prochains messages.'}</p>
+        <button class="pop-item" data-act="compact">${ic('chat')}<span><b>Compacter</b><small>Résumer et garder l’essentiel</small></span></button>
+        <button class="pop-item" data-act="clear">${ic('plus')}<span><b>Repartir à neuf</b><small>Nouvelle session dans le même dossier</small></span></button>
+        <button class="pop-item" data-act="term">${ic('terminal')}<span><b>Ouvrir dans le Terminal</b><small>Reprendre cette conversation dans Claude Code</small></span></button>
+      </div></div>`;
   renderDocsBtn();
   head.querySelector('[data-act="pin"]').onclick = () => togglePin(s.id);
-  head.querySelector('[data-act="term"]').onclick = () => api('/api/open-terminal', { id: s.id, cwd: s.cwd }).then(() => toast('Session ouverte dans le Terminal'), e => toast(e.message));
   const f = head.querySelector('[data-act="finder"]'); if (f) f.onclick = () => api('/api/reveal', { cwd: s.cwd });
-  const lvl = ctxLevel(s.ctx);
-  if (lvl === 'ok') { $('#ctxBar').innerHTML = ''; return; }
-  const msg = lvl === 'warn' ? `Contexte de ${fmtK(s.ctx)} tokens : chaque message renvoie tout l’historique.` : `Contexte lourd (${fmtK(s.ctx)} tokens) : chaque message coûte cher.`;
-  // repliée : une simple pastille pour la rouvrir (mémorisé pour cette conversation)
-  if (S.ctxHidden.has(s.id)) {
-    $('#ctxBar').innerHTML = `<div class="ctx-mini"><button class="chip ${lvl === 'bad' ? 'red' : 'accent'}" data-act="ctxshow">🧠 Contexte ${fmtK(s.ctx)} · voir</button></div>`;
-    $('#ctxBar [data-act="ctxshow"]').onclick = () => { S.ctxHidden.delete(s.id); renderSessionHead(); };
-    return;
-  }
-  $('#ctxBar').innerHTML = `<div class="ctx-bar ${lvl}"><span class="grow">${msg}</span>
-    <button class="btn btn-sm btn-primary" data-act="compact">Compacter</button><button class="btn btn-sm" data-act="clear">Repartir à neuf</button>
-    <button class="icon-btn" data-act="ctxhide" title="Masquer">${ic('x')}</button></div>`;
-  $('#ctxBar [data-act="compact"]').onclick = () => send('/compact garde les décisions prises, les fichiers modifiés et ce qui reste à faire');
-  $('#ctxBar [data-act="clear"]').onclick = () => newSession(s.scratch ? '' : s.cwd);
-  $('#ctxBar [data-act="ctxhide"]').onclick = () => { S.ctxHidden.add(s.id); renderSessionHead(); };
+  const pop = $('#ctxPop', head);
+  head.querySelector('[data-act="ctx"]').onclick = e => { e.stopPropagation(); pop.classList.toggle('hidden'); };
+  pop.querySelector('[data-act="compact"]').onclick = () => { pop.classList.add('hidden'); send('/compact garde les décisions prises, les fichiers modifiés et ce qui reste à faire'); };
+  pop.querySelector('[data-act="clear"]').onclick = () => newSession(s.scratch ? '' : s.cwd);
+  pop.querySelector('[data-act="term"]').onclick = () => { pop.classList.add('hidden'); api('/api/open-terminal', { id: s.id, cwd: s.cwd }).then(() => toast('Session ouverte dans le Terminal'), err => toast(err.message)); };
+  $('#ctxBar').innerHTML = '';
 }
 function msgHTML(m) {
   if (m.role === 'user') {
@@ -1260,6 +1258,7 @@ function startRename(id, el) {
 
 // ================== Évènements globaux ==================
 document.addEventListener('click', e => {
+  if (!e.target.closest('.ctx-wrap')) $('#ctxPop')?.classList.add('hidden');
   if (e.target.closest('.rename-input')) return;
   const qk = e.target.closest('[data-quick]'); if (qk) { setQuick(qk.dataset.quick); return; }
   const qn = e.target.closest('[data-qnow]'); if (qn) { sendNow(); return; }
