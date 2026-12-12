@@ -413,6 +413,7 @@ function updateReco() {
 function bindComposer(root) {
   const ta = $('#prompt', root);
   ta.addEventListener('input', () => { autoGrow(ta); updateReco(); });
+  ta.addEventListener('paste', e => { const f = [...(e.clipboardData?.files || [])]; if (f.length) { e.preventDefault(); uploadFiles(f, { attach: true }); } });
   ta.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
   $('#cfgBtn', root).onclick = () => { S.composer.open = !S.composer.open; $('#opts', root).classList.toggle('hidden', !S.composer.open); $('#cfgBtn', root).classList.toggle('open', S.composer.open); };
   $('#taskSel', root).onchange = e => { S.composer.task = e.target.value || null; updateReco(); };
@@ -497,7 +498,7 @@ async function send(forcedPrompt, opt = {}) {
   if (ta && forcedPrompt == null) { ta.value = ''; autoGrow(ta); }
   if (!sid) { S.state.lastCwd = cwd; api('/api/state', { lastCwd: cwd }); }
   // on garde à l'écran ce qui a déjà été échangé pendant cette visite
-  const userItem = { role: 'user', text: text + (att.length ? '\n📎 ' + att.map(a => a.name).join(', ') : '') };
+  const userItem = { role: 'user', text, attach: att.map(a => a.path) };
   const live = { startedAt: Date.now(), running: true, thinking: true, items: [...(prev?.items || []), userItem], runId: null, sessionId: sid, cwd };
   S.live.set(key, live);
   if (viewing && S.view !== 'session') { S.draftCwd = cwd; show('session'); renderSessionView(); }
@@ -648,7 +649,16 @@ function renderSessionHead() {
   $('#ctxBar [data-act="clear"]').onclick = () => newSession(s.scratch ? '' : s.cwd);
 }
 function msgHTML(m) {
-  if (m.role === 'user') return `<div class="msg user"><div class="bubble">${esc(m.text)}</div></div>`;
+  if (m.role === 'user') {
+    let text = m.text, files = m.attach || [];
+    // dans l'historique, les fichiers joints sont listés à la fin du message envoyé à Claude
+    const j = text.match(/\n\nDocuments joints \(lis-les si c’est utile pour la tâche\) :\n((?:- .+(?:\n|$))+)/);
+    if (j) { files = files.concat(j[1].trim().split('\n').map(l => l.replace(/^- /, ''))); text = text.replace(j[0], ''); }
+    const box = files.length ? `<div class="msg-files">${files.map(f => IMG_RE.test(f)
+      ? `<img class="thumb" src="${viewUrl(f)}" alt="" loading="lazy" title="${esc(f.split(/[\\/]/).pop())} : cliquer pour agrandir" data-file="${esc(f)}">`
+      : `<button class="file-chip" data-file="${esc(f)}"><span class="doc-ic">${ic('file')}<small>${esc(extOf(f).slice(0, 4).toUpperCase())}</small></span><span>${esc(f.split(/[\\/]/).pop())}</span></button>`).join('')}</div>` : '';
+    return `<div class="msg user">${box}${text.trim() ? `<div class="bubble">${esc(text)}</div>` : ''}</div>`;
+  }
   if (m.role === 'assistant') return `<div class="msg assistant"><div class="bubble">${md(m.text)}</div></div>`;
   if (m.role === 'marker') return `<div class="msg marker"><span>${esc(m.text)}</span></div>`;
   if (m.role === 'error') return `<div class="msg error"><div class="bubble">${esc(m.text)}</div></div>`;
@@ -899,7 +909,7 @@ const docUrl = (key, name) => `/api/docs/file?key=${encodeURIComponent(key)}&nam
 function docRowHTML(key, d, { attachable } = {}) {
   const on = S.attach.some(a => a.path === d.path);
   return `<div class="doc">
-    <span class="doc-ic">${ic('file')}<small>${esc((d.name.split('.').pop() || '').slice(0, 4).toUpperCase())}</small></span>
+    ${IMG_RE.test(d.name) ? `<img class="doc-thumb" src="${viewUrl(d.path)}" alt="" loading="lazy" data-file="${esc(d.path)}">` : `<span class="doc-ic">${ic('file')}<small>${esc((d.name.split('.').pop() || '').slice(0, 4).toUpperCase())}</small></span>`}
     <a class="doc-txt" data-file="${esc(d.path)}" title="Afficher"><span class="doc-n">${esc(d.name)}</span><span class="doc-m">${fmtSize(d.size)} · ${ago(d.mtime)}</span></a>
     <span class="doc-act">
       ${attachable ? `<button class="icon-btn${on ? ' on' : ''}" data-attach="${esc(d.name)}" title="${on ? 'Retirer du prochain message' : 'Joindre au prochain message'}">${ic('clip')}</button>` : ''}
@@ -960,7 +970,9 @@ function toggleAttach(name) {
 function renderAttach() {
   const row = $('#attachRow'); if (!row) return;
   row.classList.toggle('hidden', !S.attach.length);
-  row.innerHTML = S.attach.map((a, i) => `<span class="att">${ic('clip')}${esc(a.name)}<button data-unattach="${i}" title="Retirer">${ic('x')}</button></span>`).join('');
+  row.innerHTML = S.attach.map((a, i) => IMG_RE.test(a.path)
+    ? `<span class="att att-img"><img src="${viewUrl(a.path)}" alt="${esc(a.name)}" title="${esc(a.name)} : cliquer pour agrandir" data-file="${esc(a.path)}"><button data-unattach="${i}" title="Retirer">${ic('x')}</button></span>`
+    : `<span class="att">${ic('clip')}${esc(a.name)}<button data-unattach="${i}" title="Retirer">${ic('x')}</button></span>`).join('');
 }
 // Après (ou pendant) un travail de Claude : afficher les documents qu'il a rangés
 async function refreshDocsAfterRun(live) {
@@ -1026,6 +1038,7 @@ function renderDocsGroups() {
 }
 
 
+const IMG_RE = /\.(png|jpe?g|gif|webp|avif|bmp|heic)$/i;
 // ================== Visionneuse de fichiers ==================
 const VIEW_KIND = ext => /^(html?|svg)$/.test(ext) ? 'page' : ext === 'pdf' ? 'pdf' : /^(png|jpe?g|gif|webp|avif|ico|bmp)$/.test(ext) ? 'image'
   : /^(mp4|webm|mov|m4v)$/.test(ext) ? 'video' : /^(mp3|m4a|wav|ogg)$/.test(ext) ? 'audio' : /^(md|markdown)$/.test(ext) ? 'md'
