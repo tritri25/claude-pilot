@@ -6,6 +6,7 @@ Un tableau de bord pour piloter **Claude Code** sans gaspiller ton quota. Il tou
 
 - **Toutes tes conversations** Claude Code au même endroit : récentes, épinglées (y compris celles épinglées dans l'app Claude), classées par dossier, renommables.
 - **Discuter avec Claude** directement depuis le tableau de bord, en voyant ses étapes en direct : son plan, les fichiers qu'il lit et ceux qu'il modifie.
+- **Des documents rangés avec chaque conversation** : briefs, captures, PDF… Tu les ajoutes par glisser-déposer, tu les joins à un message pour que Claude les lise, et tu les retrouves tous dans la page Documents.
 - **Le bon modèle pour chaque tâche** : tu décris ta demande, Claude Pilot choisit le modèle (Haiku, Sonnet, Opus) et l'effort selon ton profil (Économie, Équilibré, Qualité).
 - **Tes limites et ta consommation** : limite 5 h, limite semaine, consommation par dossier et par modèle.
 - **Les bons réflexes** : alerte quand une conversation devient lourde, bouton « Compacter », analyse du poids de tes fichiers CLAUDE.md.
@@ -60,7 +61,7 @@ Avec un abonnement, la « consommation » n'est pas une facture : c'est la part 
 
 Tout reste sur ton ordinateur. Claude Pilot lit les fichiers que Claude Code et l'app Claude enregistrent déjà, et n'envoie rien ailleurs. Le serveur n'accepte que les connexions venant de ton propre ordinateur (`localhost`), et chaque page reçoit un jeton secret : un autre site ouvert dans ton navigateur ne peut pas piloter Claude à ta place.
 
-Les préférences de Claude Pilot (épingles, titres, cache) sont rangées dans :
+Les préférences de Claude Pilot (épingles, titres, cache) et tes documents (sous-dossier `documents`) sont rangés dans :
 - Mac : `~/Library/Application Support/Claude Pilot`
 - Windows : `%APPDATA%\Claude Pilot`
 

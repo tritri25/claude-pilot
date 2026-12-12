@@ -40,7 +40,7 @@ const STATE_FILE = path.join(DATA, 'state.json');
 const CACHE_FILE = path.join(DATA, 'cache.json');
 
 // ---------- état (épingles, profil, préférences) ----------
-const defaultState = { pins: [], profile: 'equilibre', lastCwd: '', permissionMode: 'auto', showArchived: false, titles: {}, unpins: [] };
+const defaultState = { pins: [], profile: 'equilibre', lastCwd: '', permissionMode: 'auto', showArchived: false, titles: {}, unpins: [], docDirs: {} };
 let state = { ...defaultState, ...readJSON(STATE_FILE, {}) };
 function saveState() { fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2)); }
 
@@ -291,6 +291,7 @@ function isScratch(cwd) {
 }
 
 function buildSessions() {
+  docCounts = countDocs();
   const files = listTranscriptFiles();
   const out = [];
   const seen = new Set();
@@ -320,6 +321,7 @@ function merge(id, f, c, d) {
     permissionMode: d?.permissionMode || '',
     archived: !!d?.archived,
     // épinglée ici, ou étoilée dans l'app Claude (sauf si on l'a désépinglée ici)
+    docsKey: sessionDocsKey(id), docsCount: docCounts.get(sessionDocsKey(id)) || 0,
     pinned: state.pins.includes(id) || (!!d?.starred && !(state.unpins || []).includes(id)),
     prompts: c?.prompts || 0, lastPrompt: c?.lastPrompt || '',
     ctx: c?.ctx || 0, compactions: c?.compactions || 0,
@@ -409,10 +411,46 @@ function claudeMdAudit(cwd) {
   });
 }
 
+// ---------- documents rangés par conversation ----------
+// Un dossier par conversation : <données>/documents/<id de session>. Une nouvelle session
+// commence avec un dossier « draft-… » qui reste ensuite associé à la session (state.docDirs).
+const DOCS = path.join(DATA, 'documents');
+const DOC_KEY = /^(draft-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const MAX_DOC = 200 * 1024 * 1024;
+let docCounts = new Map();
+function docsDir(key) { if (!DOC_KEY.test(String(key || ''))) throw new Error('Dossier de documents invalide'); return path.join(DOCS, key); }
+function sessionDocsKey(id) { return state.docDirs?.[id] || id; }
+function safeName(n) {
+  n = path.basename(String(n || '').replace(/\\/g, '/')).replace(/[\x00-\x1f<>:"/\\|?*]/g, '_').trim().slice(0, 180);
+  return !n || /^\.+$/.test(n) ? 'document' : n.replace(/^\./, '_');
+}
+function uniqueName(dir, n) {
+  if (!fs.existsSync(path.join(dir, n))) return n;
+  const ext = path.extname(n), b = n.slice(0, n.length - ext.length);
+  for (let i = 2; ; i++) { const c = `${b} (${i})${ext}`; if (!fs.existsSync(path.join(dir, c))) return c; }
+}
+function listDocs(key) {
+  const dir = docsDir(key);
+  return safeReaddir(dir).filter(f => !f.startsWith('.')).map(f => {
+    try { const st = fs.statSync(path.join(dir, f)); return st.isFile() ? { name: f, size: st.size, mtime: st.mtimeMs, path: path.join(dir, f) } : null; } catch { return null; }
+  }).filter(Boolean).sort((a, b) => b.mtime - a.mtime);
+}
+function countDocs() {
+  const m = new Map();
+  for (const k of safeReaddir(DOCS)) if (DOC_KEY.test(k)) { const n = safeReaddir(path.join(DOCS, k)).filter(f => !f.startsWith('.')).length; if (n) m.set(k, n); }
+  return m;
+}
+const DOC_TYPES = { '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp',
+  '.txt': 'text/plain; charset=utf-8', '.md': 'text/plain; charset=utf-8', '.csv': 'text/plain; charset=utf-8', '.json': 'text/plain; charset=utf-8',
+  '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav' };
+
+const DOCS_PROMPT = d => `Cette conversation est pilotée depuis Claude Pilot et possède un dossier « Documents » : ${d}
+Quand tu produis un document important que l'utilisateur voudra retrouver plus tard (brief, rapport, script, plan, résumé, export, livrable…), enregistre-le directement dans ce dossier avec un nom de fichier clair (ou copies-y la version finale s'il doit aussi exister ailleurs), puis mentionne-le dans ta réponse. N'y mets pas de fichiers temporaires ou intermédiaires. Les fichiers que l'utilisateur y a déposés sont lisibles quand il te les signale.`;
+
 // ---------- lancer Claude Code ----------
 const runs = new Map(); // runId -> { proc, events[], clients:Set, sessionId, ended }
 
-function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name }) {
+function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name, docsKey }) {
   if (sessionId && !UUID.test(sessionId)) throw new Error('Session invalide');
   if (!cwd || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) throw new Error("Ce dossier n'existe pas : " + cwd);
   if (!prompt || !prompt.trim()) throw new Error('Message vide');
@@ -425,6 +463,14 @@ function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name 
   if (permissionMode) args.push('--permission-mode', permissionMode);
   if (sessionId) args.push('--resume', sessionId);
   else if (name) args.push('--name', name.slice(0, 80));
+  // Dossier Documents de la conversation : Claude peut y lire les fichiers joints
+  // et y ranger lui-même les documents importants qu'il produit.
+  const key = docsKey || (sessionId ? sessionDocsKey(sessionId) : '');
+  if (key) {
+    const d = docsDir(key);
+    fs.mkdirSync(d, { recursive: true });
+    args.push('--add-dir', d, '--append-system-prompt', DOCS_PROMPT(d));
+  }
   const runId = crypto.randomUUID();
   const [cmd, cmdArgs] = claudeCommand(args);
   const proc = spawn(cmd, cmdArgs, { cwd, env: cleanEnv(), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
@@ -438,7 +484,11 @@ function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name 
   proc.stdin.end(prompt);
   readline.createInterface({ input: proc.stdout }).on('line', line => {
     let o; try { o = JSON.parse(line); } catch { return; }
-    if (o.session_id && !run.sessionId) { run.sessionId = o.session_id; emit({ k: 'session', sessionId: o.session_id }); }
+    if (o.session_id && !run.sessionId) {
+      run.sessionId = o.session_id;
+      if (key && key.startsWith('draft-') && UUID.test(o.session_id)) { state.docDirs = { ...(state.docDirs || {}), [o.session_id]: key }; saveState(); }
+      emit({ k: 'session', sessionId: o.session_id });
+    }
     if (o.type === 'stream_event') {
       const e = o.event;
       if (e?.type === 'content_block_delta' && e.delta?.type === 'text_delta') emit({ k: 'delta', text: e.delta.text });
@@ -609,6 +659,55 @@ const server = http.createServer(async (req, res) => {
       const { cwd } = await body(req);
       if (!cwd || !fs.existsSync(cwd)) return send(res, 400, { error: 'Dossier introuvable' });
       reveal(cwd); return send(res, 200, { ok: true });
+    }
+    // ----- documents -----
+    if (p === '/api/docs' && req.method === 'GET') return send(res, 200, { docs: listDocs(url.searchParams.get('key')), dir: docsDir(url.searchParams.get('key')) });
+    if (p === '/api/docs/all' && req.method === 'GET') {
+      const owner = new Map(Object.entries(state.docDirs || {}).map(([sid, k]) => [k, sid]));
+      const groups = [];
+      for (const k of safeReaddir(DOCS)) if (DOC_KEY.test(k)) { const docs = listDocs(k); if (docs.length) groups.push({ key: k, sessionId: owner.get(k) || (UUID.test(k) ? k : null), docs }); }
+      return send(res, 200, { groups });
+    }
+    if (p === '/api/docs/upload' && req.method === 'POST') {
+      const dir = docsDir(url.searchParams.get('key'));
+      fs.mkdirSync(dir, { recursive: true });
+      const name = uniqueName(dir, safeName(url.searchParams.get('name')));
+      const dest = path.join(dir, name), tmp = path.join(dir, '.' + crypto.randomUUID() + '.part');
+      const out = fs.createWriteStream(tmp);
+      let size = 0;
+      try {
+        for await (const c of req) {
+          size += c.length;
+          if (size > MAX_DOC) throw new Error('Fichier trop gros (200 Mo maximum)');
+          if (!out.write(c)) await new Promise(r => out.once('drain', r));
+        }
+        await new Promise((r, j) => out.end(e => e ? j(e) : r()));
+        fs.renameSync(tmp, dest);
+      } catch (e) { out.destroy(); fs.rmSync(tmp, { force: true }); return send(res, 400, { error: e.message }); }
+      return send(res, 200, { name, path: dest, size });
+    }
+    if (p === '/api/docs/file' && req.method === 'GET') {
+      const f = path.join(docsDir(url.searchParams.get('key')), safeName(url.searchParams.get('name')));
+      let st; try { st = fs.statSync(f); } catch { return send(res, 404, { error: 'Document introuvable' }); }
+      const type = DOC_TYPES[path.extname(f).toLowerCase()];
+      // « sandbox » : un document ouvert ne peut jamais agir sur le tableau de bord
+      res.writeHead(200, { 'Content-Type': type || 'application/octet-stream', 'Content-Length': st.size, 'Cache-Control': 'no-store',
+        'Content-Disposition': `${type ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(path.basename(f))}`,
+        'Content-Security-Policy': 'sandbox', 'X-Content-Type-Options': 'nosniff' });
+      fs.createReadStream(f).pipe(res); return;
+    }
+    if (p === '/api/docs/delete' && req.method === 'POST') {
+      const { key, name } = await body(req);
+      fs.rmSync(path.join(docsDir(key), safeName(name)), { force: true });
+      return send(res, 200, { ok: true });
+    }
+    if (p === '/api/docs/reveal' && req.method === 'POST') {
+      const { key, name } = await body(req);
+      const dir = docsDir(key); fs.mkdirSync(dir, { recursive: true });
+      if (name && IS_MAC) spawn('open', ['-R', path.join(dir, safeName(name))], { detached: true, stdio: 'ignore' }).unref();
+      else if (name && IS_WIN) spawn('explorer.exe', ['/select,', path.join(dir, safeName(name))], { detached: true, stdio: 'ignore' }).unref();
+      else reveal(dir);
+      return send(res, 200, { ok: true });
     }
     if (p === '/api/quit' && req.method === 'POST') {
       send(res, 200, { ok: true });

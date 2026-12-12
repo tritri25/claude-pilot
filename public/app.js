@@ -12,6 +12,11 @@ async function api(path, body) {
     body: body ? JSON.stringify(body) : undefined,
   });
   const j = await r.json().catch(() => ({}));
+  // Claude Pilot a redémarré : la page a un ancien jeton, on la recharge (au plus une fois toutes les 15 s)
+  if (r.status === 401) {
+    let last = 0; try { last = +sessionStorage.getItem('pilot-reload') || 0; } catch {}
+    if (Date.now() - last > 15000) { try { sessionStorage.setItem('pilot-reload', Date.now()); } catch {} location.reload(); }
+  }
   if (!r.ok) throw new Error(j.error || 'Erreur ' + r.status);
   return j;
 }
@@ -81,6 +86,7 @@ const S = {
   messages: new Map(), live: new Map(), // sessionId|'draft' -> live run
   composer: { task: null, model: '', effort: '', scope: true, open: false },
   openSteps: new Set(), showFolders: false,
+  docs: new Map(), attach: [], uploaded: new Set(), draftDocsKey: null, docsOpen: false, allDocs: null,
 };
 
 // ================== Formats ==================
@@ -194,6 +200,10 @@ const ICONS = {
   terminal: '<path d="m5 8 4 4-4 4M12 16h7"/><rect x="2" y="3" width="20" height="18" rx="3"/>',
   stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
+  file: '<path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8z"/><path d="M14 3v5h5"/>',
+  clip: '<path d="M20.5 11.5 12 20a5 5 0 0 1-7-7l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.7-7.7"/>',
+  x: '<path d="M6 6l12 12M18 6 6 18"/>',
+  trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>',
   pencil: '<path d="M4 20h4L19 9l-4-4L4 16z"/>',
   tune: '<path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/><circle cx="12" cy="12" r="3"/>',
 };
@@ -253,7 +263,7 @@ function renderQuota() { $$('[data-quota]').forEach(el => { el.innerHTML = quota
 // ================== Navigation ==================
 function show(view) {
   S.view = view;
-  for (const v of ['home', 'session', 'track', 'library', 'info']) $('#view-' + v).classList.toggle('hidden', v !== view);
+  for (const v of ['home', 'session', 'track', 'library', 'info', 'docs']) $('#view-' + v).classList.toggle('hidden', v !== view);
   // un seul composer dans la page à la fois (les #prompt sont uniques)
   if (view !== 'home') $('#view-home').innerHTML = '';
   if (view !== 'session') $('#view-session').innerHTML = '';
@@ -262,9 +272,11 @@ function show(view) {
   if (view === 'track') renderTrack();
   if (view === 'library') renderLibrary();
   if (view === 'info') renderInfo();
+  if (view === 'docs') renderDocsPage();
   renderSide();
 }
 async function openSession(id) {
+  if (S.current !== id) S.attach = [];
   S.current = id; S.draftCwd = null; S.composer.open = false;
   const old = S.live.get(id); if (old && !old.running) S.live.delete(id);
   show('session');
@@ -275,7 +287,7 @@ async function openSession(id) {
   }
 }
 function newSession(cwd) {
-  S.current = null; S.composer.open = false;
+  S.current = null; S.composer.open = false; S.attach = []; S.draftDocsKey = null;
   S.draftCwd = cwd || S.state.lastCwd || knownFolders()[0]?.cwd || '';
   show('session');
   renderSessionView();
@@ -296,8 +308,10 @@ function folderSelectHTML(current) {
 function composerHTML({ withFolder, placeholder, sendLabel }) {
   const c = S.composer;
   return `<div class="composer" id="composer">
+    <div class="attach-row hidden" id="attachRow"></div>
     <textarea id="prompt" placeholder="${esc(placeholder)}"></textarea>
     <div class="bar">
+      <label class="cfg-btn" title="Joindre un document">${ic('clip')}<input type="file" multiple hidden id="attachInput"></label>
       ${withFolder ? folderSelectHTML(S.draftCwd) : ''}
       <button class="cfg-btn${c.open ? ' open' : ''}" id="cfgBtn" title="Modèle, effort et permissions">${ic('tune')}<span id="cfgLabel"></span></button>
       <span class="grow"></span>
@@ -345,6 +359,8 @@ function bindComposer(root) {
   $('#permSel', root).onchange = e => { S.state.permissionMode = e.target.value; api('/api/state', { permissionMode: e.target.value }); };
   $('#scopeChk', root).onchange = e => { S.composer.scope = e.target.checked; };
   $('#sendBtn', root).onclick = () => send();
+  $('#attachInput', root).onchange = e => { const f = [...e.target.files]; e.target.value = ''; uploadFiles(f, { attach: true }); };
+  renderAttach();
   $('#stopBtn', root).onclick = stopRun;
   bindFolderSelect(root);
   updateReco();
@@ -375,16 +391,20 @@ async function send(forcedPrompt) {
   const model = S.composer.model || r?.model || '';
   const effort = S.composer.effort || r?.effort || '';
   const isSlash = text.startsWith('/');
-  const prompt = !isSlash && S.composer.scope ? text + SCOPE_TEXT : text;
+  const att = isSlash ? [] : S.attach.splice(0);
+  let prompt = !isSlash && S.composer.scope ? text + SCOPE_TEXT : text;
+  if (att.length) prompt += '\n\nDocuments joints (lis-les si c’est utile pour la tâche) :\n' + att.map(a => '- ' + a.path).join('\n');
+  const docsKey = currentDocsKey();
+  renderAttach();
   if (ta && !forcedPrompt) { ta.value = ''; autoGrow(ta); }
   if (!S.current) { S.state.lastCwd = cwd; api('/api/state', { lastCwd: cwd }); }
   const key = S.current || 'draft';
-  const live = { running: true, thinking: true, items: [{ role: 'user', text }], runId: null, sessionId: S.current };
+  const live = { startedAt: Date.now(), running: true, thinking: true, items: [{ role: 'user', text: text + (att.length ? '\n📎 ' + att.map(a => a.name).join(', ') : '') }], runId: null, sessionId: S.current };
   S.live.set(key, live);
   if (S.view !== 'session') { S.draftCwd = cwd; show('session'); renderSessionView(); }
   renderMsgs(true); renderComposerState();
   try {
-    const j = await api('/api/run', { sessionId: S.current, cwd, prompt, model: isSlash ? '' : model, effort: isSlash ? '' : effort, permissionMode: S.state.permissionMode, name: S.current ? undefined : text.slice(0, 60) });
+    const j = await api('/api/run', { sessionId: S.current, cwd, prompt, model: isSlash ? '' : model, effort: isSlash ? '' : effort, permissionMode: S.state.permissionMode, name: S.current ? undefined : text.slice(0, 60), docsKey });
     live.runId = j.runId;
     follow(live, key);
   } catch (e) {
@@ -404,14 +424,14 @@ function follow(live, key) {
     else if (e.k === 'textStart') { live.thinking = false; cur = { role: 'assistant', text: '', streaming: true }; live.items.push(cur); }
     else if (e.k === 'delta') { live.thinking = false; if (!cur) { cur = { role: 'assistant', text: '', streaming: true }; live.items.push(cur); } cur.text += e.text; }
     else if (e.k === 'text') { if (cur && cur.streaming) { cur.text = e.text; cur.streaming = false; cur = null; } else live.items.push({ role: 'assistant', text: e.text }); live.thinking = true; }
-    else if (e.k === 'tool') { live.thinking = false; cur = null; const { k, ...it } = e; live.items.push(it); }
+    else if (e.k === 'tool') { live.thinking = false; cur = null; const { k, ...it } = e; live.items.push(it); if (/\/documents\/(draft-)?[0-9a-f-]{36}\//.test(e.summary || '')) setTimeout(() => refreshDocsAfterRun(live), 1500); }
     else if (e.k === 'status') live.items.push({ role: 'marker', text: e.text });
     else if (e.k === 'result') {
       cur = null;
       if (e.isError) live.items.push({ role: 'error', text: e.authError ? "Claude Code n'est pas connecté sur ce Mac (jeton expiré).\nOuvre un terminal, tape : claude   puis /login, et réessaie." : (e.text || 'Erreur') });
       live.items.push({ role: 'result', text: `${(e.durationMs / 1000 || 0).toFixed(0)} s${e.cost != null ? ' · ' + fmtCost(e.cost) + ' (équiv. API)' : ''}` });
     } else if (e.k === 'error') live.items.push({ role: 'error', text: e.text });
-    else if (e.k === 'end') { live.running = false; live.thinking = false; es.close(); setTimeout(loadSessions, 600); renderComposerState(); }
+    else if (e.k === 'end') { live.running = false; live.thinking = false; es.close(); setTimeout(loadSessions, 600); renderComposerState(); refreshDocsAfterRun(live); }
     const showing = (S.current && S.current === live.sessionId) || (!S.current && key === 'draft');
     if (showing && S.view === 'session') renderMsgs();
   };
@@ -430,7 +450,7 @@ function stepInfo(m) {
   switch (n) {
     case 'Read': return { verb: 'Lit', obj: base(s), det: s };
     case 'Edit': case 'MultiEdit': case 'NotebookEdit': return { verb: 'Modifie', obj: base(s), det: s };
-    case 'Write': return { verb: 'Écrit', obj: base(s), det: s };
+    case 'Write': return /\/documents\/(draft-)?[0-9a-f-]{36}\//.test(s) ? { verb: 'Range dans les documents', obj: base(s), det: s } : { verb: 'Écrit', obj: base(s), det: s };
     case 'Bash': return m.desc ? { verb: m.desc, det: s } : { verb: 'Lance une commande', det: s };
     case 'Grep': case 'Glob': return { verb: 'Cherche', obj: s };
     case 'WebFetch': { let h = s; try { h = new URL(s).host; } catch {} return { verb: 'Consulte', obj: h, det: s }; }
@@ -465,13 +485,15 @@ function stepsHTML(group, gkey, live, isLast) {
 // ================== Vue Session ==================
 function renderSessionView() {
   const s = S.current ? byId(S.current) : null;
-  $('#view-session').innerHTML = `
+  $('#view-session').innerHTML = `<div class="s-main">
     <div class="s-head" id="sHead"></div>
     <div id="ctxBar"></div>
     <div class="msgs" id="msgs"></div>
     <div class="plan-wrap" id="planBox"></div>
-    <div class="composer-wrap">${composerHTML({ withFolder: !s, placeholder: s ? 'Continue la conversation…' : 'Que veux-tu faire ?', sendLabel: 'Envoyer' })}</div>`;
+    <div class="composer-wrap">${composerHTML({ withFolder: !s, placeholder: s ? 'Continue la conversation…' : 'Que veux-tu faire ?', sendLabel: 'Envoyer' })}</div>
+  </div><aside class="docs-panel hidden" id="docsPanel"></aside><div class="drop-overlay hidden" id="dropOverlay"><div>${ic('file')}Dépose tes fichiers : ils sont rangés avec cette conversation et joints au prochain message</div></div>`;
   renderSessionHead();
+  renderDocsPanel();
   bindComposer($('#view-session'));
   renderMsgs(true); renderComposerState();
 }
@@ -479,16 +501,19 @@ function renderSessionHead() {
   const s = S.current ? byId(S.current) : null;
   const head = $('#sHead'); if (!head || $('.rename-input', head)) return;
   if (!s) {
-    head.innerHTML = `<div class="txt"><div class="t">Nouvelle session</div><div class="s">Claude Code démarre dans le dossier choisi</div></div>`;
+    head.innerHTML = `<div class="txt"><div class="t">Nouvelle session</div><div class="s">Claude Code démarre dans le dossier choisi</div></div><button class="btn btn-sm" id="docsBtn" data-act="docs"></button>`;
+    renderDocsBtn();
     $('#ctxBar').innerHTML = ''; return;
   }
   const meta = [s.scratch ? 'Sans dossier' : s.folder, s.model && shortModel(s.model), `${s.prompts} message${s.prompts > 1 ? 's' : ''}`, s.cost != null && fmtCost(s.cost)].filter(Boolean).join(' · ');
   head.innerHTML = `
     <div class="txt"><div class="t">${esc(s.title)}</div><div class="s" title="${esc(s.cwd)}">${esc(meta)}</div></div>
     <button class="icon-btn" data-rename="${s.id}" title="Renommer">${ic('pencil')}</button>
+    <button class="btn btn-sm" id="docsBtn" data-act="docs"></button>
     <button class="icon-btn${s.pinned ? ' on' : ''}" data-act="pin" title="${s.pinned ? 'Désépingler' : 'Épingler'}">${ic('star')}</button>
     ${!s.scratch ? `<button class="btn btn-sm" data-act="finder">${ic('folder')} ${window.PILOT_OS === 'win' ? 'Explorateur' : window.PILOT_OS === 'mac' ? 'Finder' : 'Dossier'}</button>` : ''}
     <button class="btn btn-sm" data-act="term">${ic('terminal')} Terminal</button>`;
+  renderDocsBtn();
   head.querySelector('[data-act="pin"]').onclick = () => togglePin(s.id);
   head.querySelector('[data-act="term"]').onclick = () => api('/api/open-terminal', { id: s.id, cwd: s.cwd }).then(() => toast('Session ouverte dans le Terminal'), e => toast(e.message));
   const f = head.querySelector('[data-act="finder"]'); if (f) f.onclick = () => api('/api/reveal', { cwd: s.cwd });
@@ -587,7 +612,7 @@ function renderHomeData() {
   $('#homeRecent').innerHTML = recent.map(s => {
     return `<div class="row-item" data-open="${s.id}">
       <span class="circle${isRunning(s) ? ' run' : ''}">${isRunning(s) ? '<span class="spin"></span>' : s.pinned ? ic('star') : ic('chat')}</span>
-      <div class="txt"><div class="t">${esc(s.title)}</div><div class="s">${esc(s.scratch ? 'Sans dossier' : s.folder)} · ${ago(s.lastActivity)}${s.model ? ' · ' + esc(shortModel(s.model)) : ''}</div></div>
+      <div class="txt"><div class="t">${esc(s.title)}</div><div class="s">${esc(s.scratch ? 'Sans dossier' : s.folder)} · ${ago(s.lastActivity)}${s.model ? ' · ' + esc(shortModel(s.model)) : ''}${s.docsCount ? ` · ${s.docsCount} document${s.docsCount > 1 ? 's' : ''}` : ''}</div></div>
       <div class="end"><button class="icon-btn${s.pinned ? ' on' : ''}" data-pin="${s.id}" title="${s.pinned ? 'Désépingler' : 'Épingler'}">${ic('star')}</button>${ic('chev')}</div>
     </div>`;
   }).join('') || '<div class="note" style="padding:0 18px">Lecture de ton historique…</div>';
@@ -707,6 +732,141 @@ async function renderLibrary() {
 }
 
 
+
+// ================== Documents de la conversation ==================
+const fmtSize = n => n >= 1e6 ? (n / 1e6).toFixed(1).replace('.', ',') + ' Mo' : n >= 1e3 ? Math.round(n / 1e3) + ' Ko' : n + ' o';
+function currentDocsKey() {
+  const s = S.current && byId(S.current);
+  if (s?.docsKey) return s.docsKey;
+  if (!S.draftDocsKey) S.draftDocsKey = 'draft-' + crypto.randomUUID();
+  return S.draftDocsKey;
+}
+const docUrl = (key, name) => `/api/docs/file?key=${encodeURIComponent(key)}&name=${encodeURIComponent(name)}&t=${T}`;
+function docRowHTML(key, d, { attachable } = {}) {
+  const on = S.attach.some(a => a.path === d.path);
+  return `<div class="doc">
+    <span class="doc-ic">${ic('file')}<small>${esc((d.name.split('.').pop() || '').slice(0, 4).toUpperCase())}</small></span>
+    <a class="doc-txt" href="${docUrl(key, d.name)}" target="_blank" rel="noopener" title="Ouvrir"><span class="doc-n">${esc(d.name)}</span><span class="doc-m">${fmtSize(d.size)} · ${ago(d.mtime)}</span></a>
+    <span class="doc-act">
+      ${attachable ? `<button class="icon-btn${on ? ' on' : ''}" data-attach="${esc(d.name)}" title="${on ? 'Retirer du prochain message' : 'Joindre au prochain message'}">${ic('clip')}</button>` : ''}
+      <button class="icon-btn" data-docreveal="${esc(key)}" data-name="${esc(d.name)}" title="Afficher dans le dossier">${ic('folder')}</button>
+      <button class="icon-btn" data-docdel="${esc(key)}" data-name="${esc(d.name)}" title="Supprimer">${ic('trash')}</button>
+    </span>
+  </div>`;
+}
+async function loadDocs(key) {
+  try { const j = await api('/api/docs?key=' + encodeURIComponent(key)); S.docs.set(key, j.docs); } catch { S.docs.set(key, []); }
+  return S.docs.get(key);
+}
+async function renderDocsPanel(reload) {
+  const panel = $('#docsPanel'); if (!panel) return;
+  panel.classList.toggle('hidden', !S.docsOpen);
+  const key = currentDocsKey();
+  if (reload || !S.docs.has(key)) await loadDocs(key);
+  if (key !== currentDocsKey()) return;
+  const docs = S.docs.get(key) || [];
+  panel.innerHTML = `
+    <div class="docs-head"><h2>Documents</h2><button class="icon-btn" data-act="closedocs" title="Fermer">${ic('x')}</button></div>
+    <p class="note">Les fichiers de cette conversation : ceux que tu ajoutes (briefs, captures, PDF…) et les documents importants que Claude y range lui-même. Joins-en un à un message pour que Claude le lise.</p>
+    <label class="drop" id="dropZone">${ic('plus')}<span>Glisse des fichiers ici<br><small>ou clique pour en ajouter</small></span><input type="file" multiple hidden id="docInput"></label>
+    <div class="docs-list">${docs.map(d => docRowHTML(key, d, { attachable: true })).join('') || '<div class="note" style="text-align:center;padding:12px 0">Aucun document pour l’instant</div>'}</div>
+    ${docs.length ? `<button class="link-btn" data-docreveal="${esc(key)}" style="padding:10px 0">Ouvrir le dossier</button>` : ''}`;
+  $('#docInput', panel).onchange = e => { uploadFiles([...e.target.files]); e.target.value = ''; };
+  renderDocsBtn();
+}
+function renderDocsBtn() {
+  const b = $('#docsBtn'); if (!b) return;
+  const n = (S.docs.get(currentDocsKey()) || []).length || (S.current && byId(S.current)?.docsCount) || 0;
+  b.innerHTML = `${ic('file')} Documents${n ? ` <span class="badge">${n}</span>` : ''}`;
+  b.classList.toggle('open', S.docsOpen);
+}
+async function uploadFiles(files, { attach = false } = {}) {
+  if (!files.length) return;
+  const key = currentDocsKey();
+  for (const f of files) {
+    toast(`Ajout de ${f.name}…`);
+    try {
+      const r = await fetch(`/api/docs/upload?key=${encodeURIComponent(key)}&name=${encodeURIComponent(f.name)}`, { method: 'POST', headers: { 'x-pilot-token': T, 'content-type': 'application/octet-stream' }, body: f });
+      const j = await r.json(); if (!r.ok) throw new Error(j.error || 'Erreur');
+      if (attach) S.attach.push({ name: j.name, path: j.path });
+      S.uploaded.add(j.path);
+    } catch (e) { toast(`${f.name} : ${e.message}`); return; }
+  }
+  toast(files.length > 1 ? `${files.length} documents ajoutés` : 'Document ajouté');
+  const s = S.current && byId(S.current); if (s) s.docsCount = (s.docsCount || 0) + files.length;
+  await renderDocsPanel(true); renderAttach();
+}
+function toggleAttach(name) {
+  const key = currentDocsKey();
+  const d = (S.docs.get(key) || []).find(x => x.name === name); if (!d) return;
+  const i = S.attach.findIndex(a => a.path === d.path);
+  if (i >= 0) S.attach.splice(i, 1); else S.attach.push({ name: d.name, path: d.path });
+  renderAttach(); renderDocsPanel();
+}
+function renderAttach() {
+  const row = $('#attachRow'); if (!row) return;
+  row.classList.toggle('hidden', !S.attach.length);
+  row.innerHTML = S.attach.map((a, i) => `<span class="att">${ic('clip')}${esc(a.name)}<button data-unattach="${i}" title="Retirer">${ic('x')}</button></span>`).join('');
+}
+// Après (ou pendant) un travail de Claude : afficher les documents qu'il a rangés
+async function refreshDocsAfterRun(live) {
+  const s = live.sessionId && byId(live.sessionId);
+  const key = s?.docsKey || (S.current === live.sessionId || !S.current ? S.draftDocsKey : null);
+  if (!key) return;
+  const docs = await loadDocs(key);
+  live.announced = live.announced || new Set();
+  const added = docs.filter(d => d.mtime >= (live.startedAt || Date.now()) - 1000 && !live.announced.has(d.name) && !S.uploaded.has(d.path));
+  added.forEach(d => live.announced.add(d.name));
+  if (s) s.docsCount = docs.length;
+  if (added.length) toast(added.length > 1 ? `Claude a rangé ${added.length} documents` : `Claude a rangé « ${added[0].name} » dans les documents`);
+  if (S.view === 'session' && currentDocsKey() === key) { if (added.length) S.docsOpen = true; renderDocsPanel(); }
+}
+async function deleteDoc(key, name) {
+  if (!confirm(`Supprimer « ${name} » ? Le fichier sera effacé de ton ordinateur.`)) return;
+  await api('/api/docs/delete', { key, name });
+  S.attach = S.attach.filter(a => a.name !== name || !a.path.includes(key));
+  const s = S.sessions.find(x => x.docsKey === key); if (s && s.docsCount) s.docsCount--;
+  toast('Document supprimé'); renderAttach();
+  if (S.view === 'docs') renderDocsPage(); else renderDocsPanel(true);
+}
+
+// ================== Page Documents ==================
+async function renderDocsPage() {
+  const el = $('#view-docs');
+  if (!$('#docsSearch', el)) {
+    el.innerHTML = `<div class="page">
+      <div class="page-head"><h1>Documents</h1><label class="search" style="width:300px;background:#fff">${ic('search')}<input id="docsSearch" placeholder="Rechercher un document" autocomplete="off"></label></div>
+      <div id="docsGroups"><div class="note">Chargement…</div></div>
+    </div>`;
+    $('#docsSearch', el).oninput = () => renderDocsGroups();
+  }
+  try { S.allDocs = (await api('/api/docs/all')).groups; } catch (e) { S.allDocs = []; toast(e.message); }
+  renderDocsGroups();
+}
+function renderDocsGroups() {
+  const box = $('#docsGroups'); if (!box) return;
+  const q = ($('#docsSearch')?.value || '').toLowerCase().trim();
+  const groups = (S.allDocs || []).map(g => {
+    const s = g.sessionId && byId(g.sessionId);
+    const title = s ? s.title : 'Nouvelle session (pas encore envoyée)';
+    const docs = q ? g.docs.filter(d => (d.name + ' ' + title).toLowerCase().includes(q)) : g.docs;
+    return { ...g, s, title, docs, last: Math.max(...g.docs.map(d => d.mtime)) };
+  }).filter(g => g.docs.length).sort((a, b) => b.last - a.last);
+  if (!groups.length) {
+    box.innerHTML = `<div class="card empty-docs">${PILO.replace('class="pilo"', 'class="pilo big-pilo"')}<h2>${q ? 'Aucun document trouvé' : 'Pas encore de documents'}</h2>
+      <p class="note" style="max-width:520px;margin:8px auto 0">Dans une conversation, clique <b>Documents</b> (ou glisse un fichier dans la page) pour ranger tes briefs, captures et PDF avec elle. Tu les retrouves tous ici.</p></div>`;
+    return;
+  }
+  box.innerHTML = groups.map(g => `<div class="card docs-group">
+    <div class="card-head">
+      <div style="min-width:0">${g.s ? `<a class="group-t" data-open="${g.s.id}">${esc(g.title)}</a>` : `<span class="group-t">${esc(g.title)}</span>`}
+      <div class="note" style="margin:2px 0 0">${g.s ? esc(g.s.scratch ? 'Sans dossier' : g.s.folder) + ' · ' : ''}${g.docs.length} document${g.docs.length > 1 ? 's' : ''}</div></div>
+      ${g.s ? `<button class="btn btn-sm" data-open="${g.s.id}">Ouvrir la conversation</button>` : ''}
+    </div>
+    <div class="docs-list">${g.docs.map(d => docRowHTML(g.key, d)).join('')}</div>
+  </div>`).join('');
+}
+
 // ================== Comment ça marche ==================
 function renderInfo() {
   const el = $('#view-info');
@@ -788,15 +948,25 @@ function renderInfo() {
       </div>
       <p class="note" style="margin:12px 0 0">Une fois fini, les étapes se replient en une ligne (« 6 étapes ») : clique dessus pour les revoir.</p>`)}
 
-    ${sec(6, 'Les quatre pages', 'Tout est accessible depuis la barre de gauche.', `
+    ${sec(6, 'Tes documents, rangés avec chaque conversation', 'Briefs, captures, PDF, exports : plus besoin de les chercher partout.', `
+      <div class="flow">
+        ${node(1, '', 'Tu ajoutes un fichier', 'Bouton <b>Documents</b> d’une conversation, trombone, ou glisser-déposer.')}${arrow}
+        ${node(2, '', 'Claude en ajoute aussi', 'Quand il produit un document important (rapport, script, export…), il le range lui-même ici.')}${arrow}
+        ${node(3, '', 'Claude peut le lire', 'Joins-le à un message : Claude l’ouvre si c’est utile.')}${arrow}
+        ${node(4, '', 'Tu le retrouves', 'Page <b>Documents</b> : tous tes fichiers, classés par conversation.', 'hl')}
+      </div>
+      <p class="note" style="margin:12px 0 0">À la différence des fichiers CLAUDE.md, ces documents ne sont pas renvoyés à chaque message : Claude ne les lit que quand tu les joins.</p>`)}
+
+    ${sec(7, 'Les pages', 'Tout est accessible depuis la barre de gauche.', `
       <div class="pages">
         <div class="pg">${ic('home')}<b>Accueil</b><span>Lancer une nouvelle tâche et reprendre une conversation récente.</span></div>
         <div class="pg">${ic('chat')}<b>Conversation</b><span>Discuter avec Claude, voir ses étapes, renommer, épingler, compacter.</span></div>
+        <div class="pg">${ic('file')}<b>Documents</b><span>Tous les fichiers rangés avec tes conversations, avec une recherche.</span></div>
         <div class="pg">${ic('chart')}<b>Suivi</b><span>Tes limites dans le temps et ce que consomme chaque dossier et chaque modèle.</span></div>
         <div class="pg">${ic('sliders')}<b>Réglages</b><span>Ton profil, le tableau du routeur et le poids de tes fichiers CLAUDE.md.</span></div>
       </div>`)}
 
-    ${sec(7, 'Les limites 5 h et semaine', 'Les deux compteurs en haut de l’accueil.', `
+    ${sec(8, 'Les limites 5 h et semaine', 'Les deux compteurs en haut de l’accueil.', `
       <div class="grid2">
         <div class="demo"><div class="demo-t">Limite 5 h</div><div class="meter"><i style="width:26%"></i></div><p class="note" style="margin:8px 0 0">Ce que tu as utilisé sur les 5 dernières heures. Elle se libère au fil du temps.</p></div>
         <div class="demo"><div class="demo-t">Limite semaine</div><div class="meter"><i style="width:10%;background:var(--ink-2)"></i></div><p class="note" style="margin:8px 0 0">Ton total de la semaine. Ces chiffres sont relevés par l’app Claude elle-même.</p></div>
@@ -829,6 +999,12 @@ document.addEventListener('click', e => {
   if (e.target.closest('.rename-input')) return;
   const cp = e.target.closest('[data-copy]'); if (cp) { copy(cp.dataset.copy); return; }
   const pin = e.target.closest('[data-pin]'); if (pin) { e.stopPropagation(); togglePin(pin.dataset.pin); return; }
+  if (e.target.closest('[data-act="docs"]')) { S.docsOpen = !S.docsOpen; renderDocsPanel(); return; }
+  if (e.target.closest('[data-act="closedocs"]')) { S.docsOpen = false; renderDocsPanel(); return; }
+  const at = e.target.closest('[data-attach]'); if (at) { toggleAttach(at.dataset.attach); return; }
+  const ua = e.target.closest('[data-unattach]'); if (ua) { S.attach.splice(+ua.dataset.unattach, 1); renderAttach(); renderDocsPanel(); return; }
+  const dd = e.target.closest('[data-docdel]'); if (dd) { deleteDoc(dd.dataset.docdel, dd.dataset.name); return; }
+  const dr = e.target.closest('[data-docreveal]'); if (dr) { api('/api/docs/reveal', { key: dr.dataset.docreveal, name: dr.dataset.name || '' }).catch(err => toast(err.message)); return; }
   const rn = e.target.closest('[data-rename]'); if (rn) { e.stopPropagation(); const box = rn.closest('[data-open], .s-head'); startRename(rn.dataset.rename, $('.conv-title, .t', box)); return; }
   const st = e.target.closest('.steps-head'); if (st) { const g = st.parentElement; g.classList.toggle('open'); const k = g.dataset.steps; g.classList.contains('open') ? S.openSteps.add(k) : S.openSteps.delete(k); return; }
   const tf = e.target.closest('[data-togglefolders]'); if (tf) { S.showFolders = !S.showFolders; renderSide(); return; }
@@ -841,6 +1017,17 @@ document.addEventListener('dblclick', e => {
   const c = e.target.closest('.conv[data-open]'); if (c) startRename(c.dataset.open, $('.conv-title', c));
 });
 $('#newSessionBtn').onclick = () => newSession();
+// glisser-déposer des fichiers dans une conversation
+let dragDepth = 0;
+const hasFiles = e => [...(e.dataTransfer?.types || [])].includes('Files');
+document.addEventListener('dragenter', e => { if (S.view !== 'session' || !hasFiles(e)) return; dragDepth++; $('#dropOverlay')?.classList.remove('hidden'); });
+document.addEventListener('dragleave', e => { if (S.view !== 'session' || !hasFiles(e)) return; if (--dragDepth <= 0) { dragDepth = 0; $('#dropOverlay')?.classList.add('hidden'); } });
+document.addEventListener('dragover', e => { if (hasFiles(e)) e.preventDefault(); });
+document.addEventListener('drop', e => {
+  if (!hasFiles(e)) return; e.preventDefault(); dragDepth = 0; $('#dropOverlay')?.classList.add('hidden');
+  if (S.view !== 'session') { toast('Ouvre une conversation pour y ranger des documents'); return; }
+  S.docsOpen = true; uploadFiles([...e.dataTransfer.files], { attach: true });
+});
 $('#search').addEventListener('input', e => { S.search = e.target.value.trim(); renderSide(); });
 document.addEventListener('keydown', e => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#search').focus(); }
