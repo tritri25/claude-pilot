@@ -590,14 +590,15 @@ function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name,
     } else if (o.type === 'system' && o.subtype === 'compact_boundary') {
       emit({ k: 'status', text: 'Contexte compacté' });
     } else if (o.type === 'result') {
-      emit({ k: 'result', isError: !!o.is_error, text: o.result, cost: o.total_cost_usd, durationMs: o.duration_ms, turns: o.num_turns, usage: o.usage, authError: o.api_error_status === 401 });
+      const interrupted = run.stopped || /^abort/.test(o.terminal_reason || '');
+      emit({ k: 'result', interrupted, isError: !!o.is_error && !interrupted, text: o.result, cost: o.total_cost_usd, durationMs: o.duration_ms, turns: o.num_turns, usage: o.usage, authError: o.api_error_status === 401 });
     }
   });
   let errBuf = '';
   proc.stderr.on('data', d => { errBuf += d.toString(); if (errBuf.length > 4000) errBuf = errBuf.slice(-4000); });
   proc.on('error', err => { emit({ k: 'error', text: 'Impossible de lancer Claude Code : ' + err.message }); });
   proc.on('close', code => {
-    if (code && errBuf.trim()) emit({ k: 'error', text: errBuf.trim().slice(-1500) });
+    if (code && errBuf.trim() && !run.stopped) emit({ k: 'error', text: errBuf.trim().slice(-1500) });
     run.ended = true; run.endedAt = Date.now(); emit({ k: 'end', code });
     for (const res of run.clients) res.end();
     run.clients.clear();
@@ -729,7 +730,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if ((m = p.match(/^\/api\/run\/([0-9a-f-]{36})\/stop$/)) && req.method === 'POST') {
-      const run = runs.get(m[1]); if (run && !run.ended) run.proc.kill('SIGINT');
+      const run = runs.get(m[1]); if (run && !run.ended) { run.stopped = true; run.proc.kill('SIGINT'); }
       return send(res, 200, { ok: true });
     }
     if (p === '/api/runs') {

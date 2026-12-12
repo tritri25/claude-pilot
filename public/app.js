@@ -548,7 +548,8 @@ function follow(live, key) {
     else if (e.k === 'status') live.items.push({ role: 'marker', text: e.text });
     else if (e.k === 'result') {
       cur = null;
-      if (e.isError) live.items.push({ role: 'error', text: e.authError ? "Claude Code n'est pas connecté sur ce Mac (jeton expiré).\nOuvre un terminal, tape : claude   puis /login, et réessaie." : (e.text || 'Erreur') });
+      if (e.interrupted) live.items.push({ role: 'marker', text: 'Interrompu' });
+      else if (e.isError) live.items.push({ role: 'error', text: e.authError ? "Claude Code n'est pas connecté sur ce Mac (jeton expiré).\nOuvre un terminal, tape : claude   puis /login, et réessaie." : (e.text || 'Erreur') });
       live.items.push({ role: 'result', text: `${(e.durationMs / 1000 || 0).toFixed(0)} s` });
     } else if (e.k === 'error') live.items.push({ role: 'error', text: e.text });
     else if (e.k === 'end') { live.running = false; live.thinking = false; es.close(); S.wasRunning.delete(live.sessionId);
