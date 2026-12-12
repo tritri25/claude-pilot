@@ -17,6 +17,7 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); 
 button, input, select, textarea { font: inherit; color: inherit; }
 .hidden { display: none !important; }
 ::selection { background: var(--accent-soft); }
+.msg.user .bubble::selection, .msg.user .bubble *::selection { background: #C4B5FD; }
 .ic { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .muted { color: var(--muted); }
 code { font-family: var(--mono); font-size: .88em; background: var(--hover); border-radius: 5px; padding: 1px 5px; }
@@ -453,3 +454,12 @@ a.group-t:hover { color: var(--accent-dark); }
 
 @media (max-width: 1100px) { .grid2 { grid-template-columns: 1fr; } .page { padding: 32px 24px 48px; } }
 @media (max-width: 760px) { .app { grid-template-columns: 1fr; } .side { display: none; } h1 { font-size: 34px; } }
+
+/* Copier un message */
+.msg { position: relative; }
+.msg-copy { display: inline-flex; align-items: center; gap: 5px; border: 0; background: transparent; color: var(--faint); font-size: 12px; cursor: pointer; padding: 4px 6px; border-radius: 7px; margin-top: 4px; opacity: 0; transition: opacity .12s; }
+.msg-copy .ic { width: 13px; height: 13px; }
+.msg:hover .msg-copy, .msg-copy:focus-visible { opacity: 1; }
+.msg-copy:hover { background: var(--hover); color: var(--ink-2); }
+.msg.user .msg-copy { display: flex; margin-left: auto; }
+.msg .bubble { user-select: text; -webkit-user-select: text; }

@@ -31,11 +31,12 @@ const TASKS = [
   { id: 'analyse', label: 'Analyser un projet', hint: 'audit, comprendre un code' },
   { id: 'debug', label: 'Bug difficile', hint: 'problème introuvable, comportement bizarre' },
   { id: 'archi', label: 'Architecture', hint: 'refonte, structure, gros choix techniques' },
+  { id: 'web', label: 'Recherche / navigateur', hint: 'chercher sur internet, utiliser Chrome, trouver une info ou une image' },
 ];
 const ROUTES = {
-  economie: { petit: ['haiku', 'low', 'off'], question: ['haiku', 'low', 'off'], contenu: ['haiku', 'medium', 'off'], bug: ['opus', 'low', 'off'], feature: ['opus', 'medium', 'léger'], analyse: ['opus', 'low', 'off'], debug: ['opus', 'high', 'on'], archi: ['opus', 'medium', 'on'] },
-  equilibre: { petit: ['haiku', 'low', 'off'], question: ['haiku', 'medium', 'off'], contenu: ['sonnet', 'medium', 'off'], bug: ['opus', 'medium', 'léger'], feature: ['opus', 'high', 'léger'], analyse: ['opus', 'medium', 'léger'], debug: ['opus', 'high', 'on'], archi: ['opus', 'high', 'on'] },
-  qualite: { petit: ['sonnet', 'low', 'off'], question: ['sonnet', 'medium', 'off'], contenu: ['sonnet', 'high', 'léger'], bug: ['opus', 'medium', 'on'], feature: ['opus', 'high', 'on'], analyse: ['opus', 'high', 'on'], debug: ['opus', 'xhigh', 'on'], archi: ['opus', 'xhigh', 'on'] },
+  economie: { petit: ['haiku', 'low', 'off'], question: ['haiku', 'low', 'off'], contenu: ['haiku', 'medium', 'off'], bug: ['opus', 'low', 'off'], feature: ['opus', 'medium', 'léger'], analyse: ['opus', 'low', 'off'], debug: ['opus', 'high', 'on'], archi: ['opus', 'medium', 'on'] , web: ['opus', 'low', 'off']},
+  equilibre: { petit: ['haiku', 'low', 'off'], question: ['haiku', 'medium', 'off'], contenu: ['sonnet', 'medium', 'off'], bug: ['opus', 'medium', 'léger'], feature: ['opus', 'high', 'léger'], analyse: ['opus', 'medium', 'léger'], debug: ['opus', 'high', 'on'], archi: ['opus', 'high', 'on'] , web: ['opus', 'medium', 'léger']},
+  qualite: { petit: ['sonnet', 'low', 'off'], question: ['sonnet', 'medium', 'off'], contenu: ['sonnet', 'high', 'léger'], bug: ['opus', 'medium', 'on'], feature: ['opus', 'high', 'on'], analyse: ['opus', 'high', 'on'], debug: ['opus', 'xhigh', 'on'], archi: ['opus', 'xhigh', 'on'] , web: ['opus', 'high', 'on']},
 };
 // Modèle et effort réellement utilisés : ce que tu as choisi dans Réglages, sinon la valeur d'origine du profil
 function route(profile, task) {
@@ -52,6 +53,7 @@ const WHY = {
   analyse: "Analyse : cadre bien le périmètre pour qu'il ne lise pas tout le projet.",
   debug: 'Problème dur à diagnostiquer : ici le raisonnement poussé vaut son prix.',
   archi: "Décisions structurantes : c'est exactement pour ça qu'Opus existe.",
+  web: 'Recherche et navigateur : Opus, le seul qui s’en sort vraiment bien.',
 };
 const PROFILES = [
   { id: 'economie', label: 'Économie max' },
@@ -75,6 +77,7 @@ function detectTask(text) {
   if (/archi|refacto|refonte|restructur|migr(er|ation)|toute l'app/.test(t)) return 'archi';
   if (/(comprends pas|aucune idée|bizarre|introuvable|toujours pas|depuis des heures|intermittent)/.test(t)) return 'debug';
   if (/bug|erreur|error|crash|marche pas|fonctionne pas|cass|corrige|fix|plante/.test(t)) return 'bug';
+  if (/navigateur|chrome|sur (internet|le web|google)|recherche[sr]? |cherche|trouve(-moi)? |photo de|image de|en ligne|site web|scrap/.test(t)) return 'web';
   if (/renomm|couleur|typo|faute|remplace|change (le|la|les) (texte|titre|mot)|padding|marge|police/.test(t)) return 'petit';
   if (/analys|audit|passe en revue|review|explique(-moi)? (le|ce) (code|projet)/.test(t)) return 'analyse';
   if (/ajoute|crée|créer|construis|développe|implémente|fonctionnalit|nouvel écran|dashboard|script/.test(t)) return 'feature';
@@ -230,6 +233,7 @@ const ICONS = {
   external: '<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
   mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
   expand: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
+  copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a1 1 0 0 1 1-1h10"/>',
   pencil: '<path d="M4 20h4L19 9l-4-4L4 16z"/>',
   tune: '<path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/><circle cx="12" cy="12" r="3"/>',
 };
@@ -654,6 +658,7 @@ function renderSessionHead() {
   pop.querySelector('[data-act="term"]').onclick = () => { pop.classList.add('hidden'); api('/api/open-terminal', { id: s.id, cwd: s.cwd }).then(() => toast('Session ouverte dans le Terminal'), err => toast(err.message)); };
   $('#ctxBar').innerHTML = '';
 }
+const copyBtn = text => `<button class="msg-copy" data-copy="${esc(String(text).replace(SCOPE_TEXT, '').trim())}" title="Copier le message">${ic('copy')} Copier</button>`;
 function msgHTML(m) {
   if (m.role === 'user') {
     let text = m.text, files = m.attach || [];
@@ -663,9 +668,9 @@ function msgHTML(m) {
     const box = files.length ? `<div class="msg-files">${files.map(f => IMG_RE.test(f)
       ? `<img class="thumb" src="${viewUrl(f)}" alt="" loading="lazy" title="${esc(f.split(/[\\/]/).pop())} : cliquer pour agrandir" data-file="${esc(f)}">`
       : `<button class="file-chip" data-file="${esc(f)}"><span class="doc-ic">${ic('file')}<small>${esc(extOf(f).slice(0, 4).toUpperCase())}</small></span><span>${esc(f.split(/[\\/]/).pop())}</span></button>`).join('')}</div>` : '';
-    return `<div class="msg user">${box}${text.trim() ? `<div class="bubble">${esc(text)}</div>` : ''}</div>`;
+    return `<div class="msg user">${box}${text.trim() ? `<div class="bubble">${esc(text)}</div>${copyBtn(text)}` : ''}</div>`;
   }
-  if (m.role === 'assistant') return `<div class="msg assistant"><div class="bubble">${md(m.text)}</div></div>`;
+  if (m.role === 'assistant') return `<div class="msg assistant"><div class="bubble">${md(m.text)}</div>${m.streaming ? '' : copyBtn(m.text)}</div>`;
   if (m.role === 'marker') return `<div class="msg marker"><span>${esc(m.text)}</span></div>`;
   if (m.role === 'error') return `<div class="msg error"><div class="bubble">${esc(m.text)}</div></div>`;
   if (m.role === 'result') return `<div class="msg result">${esc(m.text)}</div>`;
@@ -673,6 +678,8 @@ function msgHTML(m) {
 }
 function renderMsgs(forceBottom) {
   const box = $('#msgs'); if (!box) return;
+  const sel = window.getSelection();
+  if (!forceBottom && sel && !sel.isCollapsed && box.contains(sel.anchorNode)) { clearTimeout(renderMsgs.t); renderMsgs.t = setTimeout(() => renderMsgs(), 800); return; }
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 160;
   const key = S.current || 'draft';
   const hist = S.current ? (S.messages.get(S.current) || null) : [];
