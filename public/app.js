@@ -33,16 +33,16 @@ const TASKS = [
   { id: 'archi', label: 'Architecture', hint: 'refonte, structure, gros choix techniques' },
 ];
 const ROUTES = {
-  economie: { petit: ['haiku', 'low', 'off'], question: ['haiku', 'low', 'off'], contenu: ['haiku', 'medium', 'off'], bug: ['sonnet', 'low', 'off'], feature: ['sonnet', 'medium', 'léger'], analyse: ['sonnet', 'low', 'off'], debug: ['sonnet', 'high', 'on'], archi: ['opus', 'medium', 'on'] },
-  equilibre: { petit: ['haiku', 'low', 'off'], question: ['haiku', 'medium', 'off'], contenu: ['sonnet', 'medium', 'off'], bug: ['sonnet', 'medium', 'léger'], feature: ['sonnet', 'high', 'léger'], analyse: ['sonnet', 'medium', 'léger'], debug: ['opus', 'high', 'on'], archi: ['opus', 'high', 'on'] },
+  economie: { petit: ['haiku', 'low', 'off'], question: ['haiku', 'low', 'off'], contenu: ['haiku', 'medium', 'off'], bug: ['opus', 'low', 'off'], feature: ['opus', 'medium', 'léger'], analyse: ['opus', 'low', 'off'], debug: ['opus', 'high', 'on'], archi: ['opus', 'medium', 'on'] },
+  equilibre: { petit: ['haiku', 'low', 'off'], question: ['haiku', 'medium', 'off'], contenu: ['sonnet', 'medium', 'off'], bug: ['opus', 'medium', 'léger'], feature: ['opus', 'high', 'léger'], analyse: ['opus', 'medium', 'léger'], debug: ['opus', 'high', 'on'], archi: ['opus', 'high', 'on'] },
   qualite: { petit: ['sonnet', 'low', 'off'], question: ['sonnet', 'medium', 'off'], contenu: ['sonnet', 'high', 'léger'], bug: ['opus', 'medium', 'on'], feature: ['opus', 'high', 'on'], analyse: ['opus', 'high', 'on'], debug: ['opus', 'xhigh', 'on'], archi: ['opus', 'xhigh', 'on'] },
 };
 const WHY = {
   petit: 'Tâche évidente : un modèle rapide suffit, inutile de le faire réfléchir.',
   question: 'Une réponse courte, pas de code à écrire : léger et rapide.',
   contenu: "De l'écriture : Sonnet écrit très bien sans la facture d'Opus.",
-  bug: 'Bug classique : Sonnet le trouve, effort moyen pour vérifier sa correction.',
-  feature: 'Développement du quotidien : Sonnet couvre ça très bien.',
+  bug: 'Tout ce qui touche au développement passe par Opus, le meilleur pour corriger un bug.',
+  feature: 'Développement : Opus, le meilleur modèle pour coder.',
   analyse: "Analyse : cadre bien le périmètre pour qu'il ne lise pas tout le projet.",
   debug: 'Problème dur à diagnostiquer : ici le raisonnement poussé vaut son prix.',
   archi: "Décisions structurantes : c'est exactement pour ça qu'Opus existe.",
@@ -120,12 +120,13 @@ function md(src) {
   const blocks = [];
   let s = String(src || '').replace(/```(\w*)\n?([\s\S]*?)```/g, (_, l, code) => { blocks.push(code.replace(/\n$/, '')); return `\u0000${blocks.length - 1}\u0000`; });
   s = esc(s);
+  const fileLink = (label, p) => `<a class="file-link" data-file="${p}">${label}</a>`;
   const inline = x => x
-    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/`([^`]+)`/g, (m, c) => looksLikeFile(c.replace(/&amp;/g, '&')) ? fileLink(`<code>${c}</code>`, c) : `<code>${c}</code>`)
     .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
     .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<i>$2</i>')
     .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
-    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, '<code>$1</code>');
+    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, l, p) => looksLikeFile(p.replace(/&amp;/g, '&')) ? fileLink(l, p) : `<code>${l}</code>`);
   const out = []; let list = null; let table = null;
   const flushList = () => { if (list) { out.push(`<${list.t}>${list.items.map(i => `<li>${inline(i)}</li>`).join('')}</${list.t}>`); list = null; } };
   const flushTable = () => { if (table) { out.push('<table>' + table.map((r, i) => '<tr>' + r.map(c => i === 0 ? `<th>${inline(c)}</th>` : `<td>${inline(c)}</td>`).join('') + '</tr>').join('') + '</table>'); table = null; } };
@@ -204,6 +205,7 @@ const ICONS = {
   clip: '<path d="M20.5 11.5 12 20a5 5 0 0 1-7-7l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.7-7.7"/>',
   x: '<path d="M6 6l12 12M18 6 6 18"/>',
   trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>',
+  external: '<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
   pencil: '<path d="M4 20h4L19 9l-4-4L4 16z"/>',
   tune: '<path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/><circle cx="12" cy="12" r="3"/>',
 };
@@ -466,7 +468,8 @@ function stepInfo(m) {
 function stepHTML(m, state) {
   const i = stepInfo(m);
   const dot = state === 'now' ? '<span class="dot now"><span class="spin"></span></span>' : `<span class="dot done">${ic('check')}</span>`;
-  return `<li class="step">${dot}<div class="step-txt"><div class="step-lab">${esc(i.verb)}${i.obj ? ' <b>' + esc(i.obj) + '</b>' : ''}</div>${i.det && i.det !== i.obj ? `<div class="step-det">${esc(i.det)}</div>` : ''}</div></li>`;
+  const view = m.file && /^(Write|Edit|MultiEdit|Read|NotebookEdit)$/.test(m.name) ? ` <button class="link-btn mini" data-file="${esc(m.file)}">Voir</button>` : '';
+  return `<li class="step">${dot}<div class="step-txt"><div class="step-lab">${esc(i.verb)}${i.obj ? ' <b>' + esc(i.obj) + '</b>' : ''}${view}</div>${i.det && i.det !== i.obj ? `<div class="step-det">${esc(i.det)}</div>` : ''}</div></li>`;
 }
 function stepsHTML(group, gkey, live, isLast) {
   const current = isLast && live?.running && !live.thinking;
@@ -549,6 +552,7 @@ function renderMsgs(forceBottom) {
     if (items[i].role === 'tool') {
       const start = i; while (i < items.length && items[i].role === 'tool') i++;
       h += stepsHTML(items.slice(start, i), `${key}:${start}`, live, i === items.length);
+      h += filesRowHTML(items.slice(start, i));
     } else h += msgHTML(items[i++]);
   }
   const last = items[items.length - 1];
@@ -746,7 +750,7 @@ function docRowHTML(key, d, { attachable } = {}) {
   const on = S.attach.some(a => a.path === d.path);
   return `<div class="doc">
     <span class="doc-ic">${ic('file')}<small>${esc((d.name.split('.').pop() || '').slice(0, 4).toUpperCase())}</small></span>
-    <a class="doc-txt" href="${docUrl(key, d.name)}" target="_blank" rel="noopener" title="Ouvrir"><span class="doc-n">${esc(d.name)}</span><span class="doc-m">${fmtSize(d.size)} · ${ago(d.mtime)}</span></a>
+    <a class="doc-txt" data-file="${esc(d.path)}" title="Afficher"><span class="doc-n">${esc(d.name)}</span><span class="doc-m">${fmtSize(d.size)} · ${ago(d.mtime)}</span></a>
     <span class="doc-act">
       ${attachable ? `<button class="icon-btn${on ? ' on' : ''}" data-attach="${esc(d.name)}" title="${on ? 'Retirer du prochain message' : 'Joindre au prochain message'}">${ic('clip')}</button>` : ''}
       <button class="icon-btn" data-docreveal="${esc(key)}" data-name="${esc(d.name)}" title="Afficher dans le dossier">${ic('folder')}</button>
@@ -865,6 +869,77 @@ function renderDocsGroups() {
     </div>
     <div class="docs-list">${g.docs.map(d => docRowHTML(g.key, d)).join('')}</div>
   </div>`).join('');
+}
+
+
+// ================== Visionneuse de fichiers ==================
+const VIEW_KIND = ext => /^(html?|svg)$/.test(ext) ? 'page' : ext === 'pdf' ? 'pdf' : /^(png|jpe?g|gif|webp|avif|ico|bmp)$/.test(ext) ? 'image'
+  : /^(mp4|webm|mov|m4v)$/.test(ext) ? 'video' : /^(mp3|m4a|wav|ogg)$/.test(ext) ? 'audio' : /^(md|markdown)$/.test(ext) ? 'md'
+  : /^(txt|csv|tsv|log|json|js|mjs|ts|tsx|jsx|css|py|sh|zsh|yml|yaml|toml|xml|sql|rb|go|rs|java|kt|swift|c|cpp|h|php|ini|srt|vtt)$/.test(ext) ? 'text' : 'other';
+const extOf = p => (String(p).split(/[\\/]/).pop().match(/\.([a-z0-9]+)$/i)?.[1] || '').toLowerCase();
+function viewUrl(p) {
+  const clean = String(p).replace(/\\/g, '/').replace(/^\/+/, '');
+  return `/view/${window.PILOT_VIEW}/` + clean.split('/').map(encodeURIComponent).join('/');
+}
+// Chemin écrit par Claude (absolu, ~/…, ou relatif au dossier de la conversation) → chemin absolu
+function resolvePath(p) {
+  p = String(p || '').trim().replace(/^file:\/\//, '');
+  try { p = decodeURI(p); } catch {}
+  if (p.startsWith('~/') || p.startsWith('~\\')) return window.PILOT_HOME + p.slice(1);
+  if (p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p)) return p;
+  const s = S.current && byId(S.current);
+  const cwd = s?.cwd || S.draftCwd;
+  return cwd ? cwd.replace(/[\\/]$/, '') + '/' + p.replace(/^\.\//, '') : null;
+}
+const looksLikeFile = c => /^(~[\\/]|\/|[A-Za-z]:[\\/]|\.\/)?[^\s<>"'`|*?]+\.[a-z0-9]{1,6}$/i.test(c) && !/^https?:/.test(c) && /[\\/]|\.(html?|pdf|md|png|jpe?g|gif|svg|webp|csv|txt|mp4|mov|mp3|wav|docx?|xlsx?|pptx?|json|zip)$/i.test(c);
+async function openViewer(p) {
+  const file = resolvePath(p);
+  if (!file) { toast('Impossible de trouver ce fichier'); return; }
+  const name = file.split(/[\\/]/).pop(), ext = extOf(file), kind = VIEW_KIND(ext), url = viewUrl(file);
+  closeViewer();
+  const box = document.createElement('div');
+  box.className = 'viewer-back'; box.id = 'viewer';
+  box.innerHTML = `<div class="viewer">
+    <div class="viewer-head">
+      <span class="doc-ic">${ic('file')}<small>${esc(ext.slice(0, 4).toUpperCase())}</small></span>
+      <div class="viewer-t"><div class="doc-n">${esc(name)}</div><div class="doc-m">${esc(file.replace(window.PILOT_HOME, '~'))}</div></div>
+      <a class="btn btn-sm" href="${url}" target="_blank" rel="noopener">${ic('external')} Nouvel onglet</a>
+      <button class="btn btn-sm" data-vact="app">Ouvrir avec l’app</button>
+      <button class="btn btn-sm" data-vact="reveal">${ic('folder')} ${window.PILOT_OS === 'win' ? 'Explorateur' : 'Finder'}</button>
+      <button class="icon-btn" data-vact="close" title="Fermer (Échap)">${ic('x')}</button>
+    </div>
+    <div class="viewer-body kind-${kind}"><div class="note" style="padding:30px;text-align:center">Chargement…</div></div>
+  </div>`;
+  document.body.appendChild(box);
+  box.addEventListener('click', e => {
+    if (e.target === box) return closeViewer();
+    const a = e.target.closest('[data-vact]'); if (!a) return;
+    if (a.dataset.vact === 'close') closeViewer();
+    if (a.dataset.vact === 'app') api('/api/open-file', { path: file }).then(() => toast('Ouverture…'), err => toast(err.message));
+    if (a.dataset.vact === 'reveal') api('/api/reveal-file', { path: file }).catch(err => toast(err.message));
+  });
+  const body = $('.viewer-body', box);
+  // vérifier que le fichier est accessible avant d'afficher
+  let r; try { r = await fetch(url, { method: kind === 'text' || kind === 'md' ? 'GET' : 'HEAD' }); } catch {}
+  if (!r || !r.ok) { body.innerHTML = `<div class="viewer-msg">${ic('file')}<b>Fichier introuvable</b>Il a peut-être été déplacé, ou il se trouve hors des dossiers de tes conversations.</div>`; return; }
+  // Les pages sont isolées par le serveur (en-tête « sandbox ») : elles ne peuvent pas toucher au tableau de bord.
+  if (kind === 'page' || kind === 'pdf') body.innerHTML = `<iframe src="${url}" title="${esc(name)}"></iframe>`;
+  else if (kind === 'image') body.innerHTML = `<img src="${url}" alt="${esc(name)}">`;
+  else if (kind === 'video') body.innerHTML = `<video src="${url}" controls autoplay></video>`;
+  else if (kind === 'audio') body.innerHTML = `<audio src="${url}" controls autoplay></audio>`;
+  else if (kind === 'md' || kind === 'text') {
+    const text = await r.text();
+    const big = text.length > 2e6;
+    body.innerHTML = kind === 'md' && !big ? `<div class="md-view">${md(text)}</div>` : `<pre class="text-view">${esc(big ? text.slice(0, 2e6) + '\n…' : text)}</pre>`;
+  } else body.innerHTML = `<div class="viewer-msg">${ic('file')}<b>Aperçu impossible pour ce type de fichier</b>Ouvre-le avec l’application prévue (Word, Excel, Keynote…).<button class="btn btn-primary" data-vact="app" style="margin-top:14px">Ouvrir avec l’app</button></div>`;
+}
+function closeViewer() { $('#viewer')?.remove(); }
+// Fichiers écrits par Claude dans un groupe d'étapes : affichés en clair, cliquables
+function filesRowHTML(group) {
+  const seen = new Set(), files = [];
+  for (const m of group) if ((m.name === 'Write' || m.name === 'NotebookEdit') && m.file && !seen.has(m.file)) { seen.add(m.file); files.push(m.file); }
+  if (!files.length) return '';
+  return `<div class="msg files-row">${files.slice(0, 12).map(f => `<button class="file-chip" data-file="${esc(f)}" title="${esc(f)}"><span class="doc-ic">${ic('file')}<small>${esc(extOf(f).slice(0, 4).toUpperCase())}</small></span><span>${esc(f.split(/[\\/]/).pop())}</span><b>Voir</b></button>`).join('')}</div>`;
 }
 
 // ================== Comment ça marche ==================
@@ -997,6 +1072,7 @@ function startRename(id, el) {
 // ================== Évènements globaux ==================
 document.addEventListener('click', e => {
   if (e.target.closest('.rename-input')) return;
+  const vw = e.target.closest('[data-file]'); if (vw) { e.preventDefault(); openViewer(vw.dataset.file); return; }
   const cp = e.target.closest('[data-copy]'); if (cp) { copy(cp.dataset.copy); return; }
   const pin = e.target.closest('[data-pin]'); if (pin) { e.stopPropagation(); togglePin(pin.dataset.pin); return; }
   if (e.target.closest('[data-act="docs"]')) { S.docsOpen = !S.docsOpen; renderDocsPanel(); return; }
@@ -1030,6 +1106,7 @@ document.addEventListener('drop', e => {
 });
 $('#search').addEventListener('input', e => { S.search = e.target.value.trim(); renderSide(); });
 document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && $('#viewer')) { closeViewer(); return; }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#search').focus(); }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'n') { e.preventDefault(); newSession(); }
 });

@@ -293,6 +293,7 @@ function isScratch(cwd) {
 function buildSessions() {
   docCounts = countDocs();
   const files = listTranscriptFiles();
+  const roots = new Set();
   const out = [];
   const seen = new Set();
   for (const f of files) {
@@ -301,8 +302,11 @@ function buildSessions() {
     if (!c && !d) continue;
     if (c && c.prompts === 0 && !d) continue;
     seen.add(f.id);
-    out.push(merge(f.id, f, c, d));
+    const s = merge(f.id, f, c, d);
+    if (s.cwd && path.resolve(s.cwd) !== HOME && path.resolve(s.cwd) !== path.parse(s.cwd).root && path.resolve(s.cwd).length > 3) roots.add(s.cwd);
+    out.push(s);
   }
+  viewRoots = roots;
   return out.filter(s => state.showArchived || !s.archived).sort((a, b) => b.lastActivity - a.lastActivity);
 }
 
@@ -376,6 +380,7 @@ async function readMessages(id, limit = 400) {
 function toolItem(b) {
   const i = b.input || {};
   const it = { role: 'tool', name: b.name, summary: toolSummary(b.name, i) };
+  if (typeof (i.file_path || i.notebook_path) === 'string') it.file = String(i.file_path || i.notebook_path).slice(0, 1000);
   if (i.description && b.name === 'Bash') it.desc = String(i.description).slice(0, 160);
   if (Array.isArray(i.todos)) it.todos = i.todos.slice(0, 30).map(t => ({ text: String(t.content || t.subject || '').slice(0, 200), active: String(t.activeForm || '').slice(0, 200), status: t.status }));
   return it;
@@ -430,16 +435,77 @@ function uniqueName(dir, n) {
   for (let i = 2; ; i++) { const c = `${b} (${i})${ext}`; if (!fs.existsSync(path.join(dir, c))) return c; }
 }
 function listDocs(key) {
-  const dir = docsDir(key);
-  return safeReaddir(dir).filter(f => !f.startsWith('.')).map(f => {
-    try { const st = fs.statSync(path.join(dir, f)); return st.isFile() ? { name: f, size: st.size, mtime: st.mtimeMs, path: path.join(dir, f) } : null; } catch { return null; }
-  }).filter(Boolean).sort((a, b) => b.mtime - a.mtime);
+  const dir = docsDir(key), out = [];
+  const walk = (d, rel, depth) => {
+    for (const f of safeReaddir(d)) {
+      if (f.startsWith('.')) continue;
+      const full = path.join(d, f), r = rel ? rel + '/' + f : f;
+      let st; try { st = fs.statSync(full); } catch { continue; }
+      if (st.isDirectory()) { if (depth < 3) walk(full, r, depth + 1); }
+      else if (out.length < 300) out.push({ name: r, size: st.size, mtime: st.mtimeMs, path: full });
+    }
+  };
+  walk(dir, '', 0);
+  return out.sort((a, b) => b.mtime - a.mtime);
+}
+// Fichier d'un dossier Documents à partir de son nom relatif (« site/index.html »), sans jamais en sortir
+function docFile(key, name) {
+  const dir = docsDir(key), f = path.resolve(dir, String(name || ''));
+  if (!f.startsWith(dir + path.sep)) throw new Error('Nom de document invalide');
+  return f;
 }
 function countDocs() {
   const m = new Map();
-  for (const k of safeReaddir(DOCS)) if (DOC_KEY.test(k)) { const n = safeReaddir(path.join(DOCS, k)).filter(f => !f.startsWith('.')).length; if (n) m.set(k, n); }
+  for (const k of safeReaddir(DOCS)) if (DOC_KEY.test(k)) { const n = listDocs(k).length; if (n) m.set(k, n); }
   return m;
 }
+
+// ---------- affichage des fichiers (visionneuse) ----------
+// Un jeton séparé, réservé à la lecture : il apparaît dans l'adresse des fichiers affichés,
+// et ne permet rien d'autre (ni lancer Claude, ni modifier quoi que ce soit).
+const VIEW_TOKEN = crypto.randomBytes(18).toString('hex');
+let viewRoots = new Set(); // dossiers de travail des conversations
+const VIEW_TYPES = {
+  '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8', '.svg': 'image/svg+xml', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
+  '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.avif': 'image/avif', '.ico': 'image/x-icon',
+  '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime', '.m4v': 'video/mp4', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav', '.ogg': 'audio/ogg',
+  '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.otf': 'font/otf', '.json': 'application/json; charset=utf-8',
+};
+const TEXT_EXT = /^\.(md|markdown|txt|csv|tsv|log|py|ts|tsx|jsx|sh|zsh|yml|yaml|toml|xml|sql|rb|go|rs|java|kt|swift|c|cpp|h|php|ini|env\.example|srt|vtt)$/i;
+function viewableRoots() {
+  const out = [];
+  for (const r of [DOCS, ...viewRoots]) { try { out.push(fs.realpathSync(r)); } catch {} }
+  return out;
+}
+function canView(file) {
+  let real; try { real = fs.realpathSync(path.resolve(file)); } catch { return null; }
+  return viewableRoots().some(r => real === r || real.startsWith(r + path.sep)) ? real : null;
+}
+function serveView(req, res, p) {
+  const parts = p.split('/'); // ['', 'view', jeton, ...chemin]
+  if (parts[2] !== VIEW_TOKEN) return send(res, 403, 'Accès refusé', 'text/plain; charset=utf-8');
+  let rest; try { rest = parts.slice(3).map(decodeURIComponent).join('/'); } catch { return send(res, 400, 'Adresse invalide', 'text/plain; charset=utf-8'); }
+  const real = canView(IS_WIN ? rest : '/' + rest);
+  let st; try { st = real && fs.statSync(real); } catch {}
+  if (!real || !st || !st.isFile()) return send(res, 404, 'Fichier introuvable, ou hors des dossiers de tes conversations.', 'text/plain; charset=utf-8');
+  const ext = path.extname(real).toLowerCase();
+  const type = VIEW_TYPES[ext] || (TEXT_EXT.test(ext) ? 'text/plain; charset=utf-8' : 'application/octet-stream');
+  const headers = { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Accept-Ranges': 'bytes',
+    'Content-Disposition': `${type === 'application/octet-stream' ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(path.basename(real))}` };
+  // Les pages affichées tournent dans un bac à sable : elles ne peuvent pas agir sur le tableau de bord.
+  if (ext !== '.pdf') headers['Content-Security-Policy'] = 'sandbox allow-scripts allow-popups allow-forms allow-modals allow-downloads';
+  // lecture par morceaux (vidéos)
+  const m = /bytes=(\d*)-(\d*)/.exec(req.headers.range || '');
+  if (m && (m[1] || m[2])) {
+    let start = m[1] ? +m[1] : st.size - +m[2], end = m[1] && m[2] ? +m[2] : st.size - 1;
+    if (start < 0 || start >= st.size || end >= st.size || start > end) { res.writeHead(416, { 'Content-Range': `bytes */${st.size}` }); return res.end(); }
+    res.writeHead(206, { ...headers, 'Content-Range': `bytes ${start}-${end}/${st.size}`, 'Content-Length': end - start + 1 });
+    return fs.createReadStream(real, { start, end }).pipe(res);
+  }
+  res.writeHead(200, { ...headers, 'Content-Length': st.size });
+  fs.createReadStream(real).pipe(res);
+}
+
 const DOC_TYPES = { '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp',
   '.txt': 'text/plain; charset=utf-8', '.md': 'text/plain; charset=utf-8', '.csv': 'text/plain; charset=utf-8', '.json': 'text/plain; charset=utf-8',
   '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav' };
@@ -577,13 +643,14 @@ const server = http.createServer(async (req, res) => {
     const p = url.pathname;
 
     if (p === '/ping') return send(res, 200, { app: 'claude-pilot' });
+    if (p.startsWith('/view/')) return serveView(req, res, p);
     if (!p.startsWith('/api/')) {
       let file = p === '/' ? '/index.html' : p;
       file = path.normalize(path.join(PUBLIC, file));
       if (!file.startsWith(PUBLIC)) return send(res, 403, 'Non');
       try {
         let buf = await fsp.readFile(file);
-        if (file.endsWith('index.html')) buf = buf.toString().replace('__TOKEN__', TOKEN).replace('__USER__', USER_FIRST.replace(/[^\p{L} '-]/gu, '')).replace('__OS__', IS_WIN ? 'win' : IS_MAC ? 'mac' : 'linux');
+        if (file.endsWith('index.html')) buf = buf.toString().replace('__TOKEN__', TOKEN).replace('__USER__', USER_FIRST.replace(/[^\p{L} '-]/gu, '')).replace('__OS__', IS_WIN ? 'win' : IS_MAC ? 'mac' : 'linux').replace('__VIEW__', VIEW_TOKEN).replace('"__HOME__"', JSON.stringify(HOME));
         return send(res, 200, buf, MIME[path.extname(file)] || 'application/octet-stream');
       } catch { return send(res, 404, 'Introuvable', 'text/plain'); }
     }
@@ -591,6 +658,10 @@ const server = http.createServer(async (req, res) => {
     // Jeton obligatoire : un autre site ouvert dans ton navigateur ne peut pas piloter Claude.
     const tok = req.headers['x-pilot-token'] || url.searchParams.get('t');
     if (tok !== TOKEN) return send(res, 401, { error: 'Jeton invalide — recharge la page' });
+    // Une action (POST) doit venir de la page elle-même : jeton en en-tête et origine du tableau de bord.
+    const origin = req.headers.origin;
+    if (origin && origin !== `http://localhost:${PORT}` && origin !== `http://127.0.0.1:${PORT}`) return send(res, 403, { error: 'Origine refusée' });
+    if (req.method !== 'GET' && req.headers['x-pilot-token'] !== TOKEN) return send(res, 401, { error: 'Jeton manquant' });
 
     if (p === '/api/sessions' && req.method === 'GET') {
       if (!scan.running) runScan();
@@ -687,7 +758,7 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { name, path: dest, size });
     }
     if (p === '/api/docs/file' && req.method === 'GET') {
-      const f = path.join(docsDir(url.searchParams.get('key')), safeName(url.searchParams.get('name')));
+      const f = docFile(url.searchParams.get('key'), url.searchParams.get('name'));
       let st; try { st = fs.statSync(f); } catch { return send(res, 404, { error: 'Document introuvable' }); }
       const type = DOC_TYPES[path.extname(f).toLowerCase()];
       // « sandbox » : un document ouvert ne peut jamais agir sur le tableau de bord
@@ -698,15 +769,25 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === '/api/docs/delete' && req.method === 'POST') {
       const { key, name } = await body(req);
-      fs.rmSync(path.join(docsDir(key), safeName(name)), { force: true });
+      fs.rmSync(docFile(key, name), { force: true });
       return send(res, 200, { ok: true });
     }
     if (p === '/api/docs/reveal' && req.method === 'POST') {
       const { key, name } = await body(req);
       const dir = docsDir(key); fs.mkdirSync(dir, { recursive: true });
-      if (name && IS_MAC) spawn('open', ['-R', path.join(dir, safeName(name))], { detached: true, stdio: 'ignore' }).unref();
-      else if (name && IS_WIN) spawn('explorer.exe', ['/select,', path.join(dir, safeName(name))], { detached: true, stdio: 'ignore' }).unref();
+      if (name && IS_MAC) spawn('open', ['-R', docFile(key, name)], { detached: true, stdio: 'ignore' }).unref();
+      else if (name && IS_WIN) spawn('explorer.exe', ['/select,', docFile(key, name)], { detached: true, stdio: 'ignore' }).unref();
       else reveal(dir);
+      return send(res, 200, { ok: true });
+    }
+    if ((p === '/api/open-file' || p === '/api/reveal-file') && req.method === 'POST') {
+      const { path: f } = await body(req);
+      const real = f && canView(f);
+      if (!real) return send(res, 404, { error: 'Fichier introuvable, ou hors des dossiers de tes conversations' });
+      if (p === '/api/reveal-file') {
+        const [cmd, args] = IS_MAC ? ['open', ['-R', real]] : IS_WIN ? ['explorer.exe', ['/select,', real]] : ['xdg-open', [path.dirname(real)]];
+        spawn(cmd, args, { detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
+      } else reveal(real); // ouvre avec l'application par défaut
       return send(res, 200, { ok: true });
     }
     if (p === '/api/quit' && req.method === 'POST') {
