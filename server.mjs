@@ -541,7 +541,8 @@ function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name,
   if (model && !/^[a-z0-9.-]{2,40}$/.test(model)) throw new Error('Modèle invalide');
   if (effort && !['low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) throw new Error('Effort invalide');
   if (permissionMode && !['auto', 'default', 'acceptEdits', 'plan', 'bypassPermissions'].includes(permissionMode)) throw new Error('Permissions invalides');
-  const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
+  // --chrome : Claude peut piloter ton vrai Chrome (extension Claude in Chrome), pas un navigateur intégré
+  const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--chrome'];
   if (model) args.push('--model', model);
   if (effort) args.push('--effort', effort);
   if (permissionMode) args.push('--permission-mode', permissionMode);
