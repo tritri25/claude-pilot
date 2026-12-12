@@ -385,6 +385,11 @@ a.group-t:hover { color: var(--accent-dark); }
 .doc-txt { cursor: pointer; }
 
 /* ---------- État des conversations : orange en cours, vert terminé ---------- */
+/* Chaque conversation est une carte séparée : de l'air entre elles et un liseré de la couleur de l'état */
+.conv { margin: 0 0 4px; }
+.conv.is-working, .conv.is-done { border-radius: var(--r-md); padding-top: 9px; padding-bottom: 9px; margin-bottom: 6px; }
+.conv.is-working { box-shadow: inset 0 0 0 1px #FED7AA; }
+.conv.is-done { box-shadow: inset 0 0 0 1px #BBF7D0; }
 .conv.is-working { background: #FFF7ED; }
 .conv.is-working .conv-title { color: #C2410C; font-weight: 600; }
 .conv.is-working .conv-meta { color: #EA580C; }
