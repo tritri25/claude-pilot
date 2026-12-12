@@ -523,7 +523,7 @@ function follow(live, key) {
     else if (e.k === 'result') {
       cur = null;
       if (e.isError) live.items.push({ role: 'error', text: e.authError ? "Claude Code n'est pas connecté sur ce Mac (jeton expiré).\nOuvre un terminal, tape : claude   puis /login, et réessaie." : (e.text || 'Erreur') });
-      live.items.push({ role: 'result', text: `${(e.durationMs / 1000 || 0).toFixed(0)} s${e.cost != null ? ' · ' + fmtCost(e.cost) + ' (équiv. API)' : ''}` });
+      live.items.push({ role: 'result', text: `${(e.durationMs / 1000 || 0).toFixed(0)} s` });
     } else if (e.k === 'error') live.items.push({ role: 'error', text: e.text });
     else if (e.k === 'end') { live.running = false; live.thinking = false; es.close(); S.wasRunning.delete(live.sessionId);
       if (live.queue?.length) {
@@ -606,7 +606,7 @@ function renderSessionHead() {
     renderDocsBtn();
     $('#ctxBar').innerHTML = ''; return;
   }
-  const meta = [s.scratch ? 'Sans dossier' : s.folder, s.model && shortModel(s.model), `${s.prompts} message${s.prompts > 1 ? 's' : ''}`, s.cost != null && fmtCost(s.cost)].filter(Boolean).join(' · ');
+  const meta = [s.scratch ? 'Sans dossier' : s.folder, s.model && shortModel(s.model), `${s.prompts} message${s.prompts > 1 ? 's' : ''}`].filter(Boolean).join(' · ');
   head.innerHTML = `
     <div class="txt"><div class="t">${esc(s.title)}</div><div class="s" title="${esc(s.cwd)}">${esc(meta)}</div></div>
     <button class="icon-btn" data-rename="${s.id}" title="Renommer">${ic('pencil')}</button>
@@ -734,15 +734,24 @@ function setProfile(p) {
 
 // ================== Suivi ==================
 const MODEL_COLORS = k => k.includes('Opus') ? '#7C3AED' : k.includes('Sonnet') ? '#A78BFA' : k.includes('Haiku') ? '#DDD6FE' : '#52525B';
+// Répartition de la consommation (mesurée par Claude Code) par dossier et par modèle
+function usageMaps() {
+  const byFolder = new Map(), byModel = new Map();
+  for (const s of S.sessions.filter(x => x.cost != null)) {
+    const k = s.scratch ? 'Sans dossier' : s.folder; byFolder.set(k, (byFolder.get(k) || 0) + s.cost);
+    for (const [m, u] of Object.entries(s.modelUsage || {})) byModel.set(shortModel(m), (byModel.get(shortModel(m)) || 0) + (u.costUSD || 0));
+  }
+  return { byFolder, byModel };
+}
+// money = true : montants en dollars (Réglages seulement) ; sinon part en %
+function usageBars(map, colorFn, money) {
+  const arr = [...map].sort((a, b) => b[1] - a[1]).slice(0, 8), max = arr[0]?.[1] || 1, total = [...map.values()].reduce((a, v) => a + v, 0) || 1;
+  return arr.map(([k, v]) => `<div class="bar-row"><span class="lab">${esc(k)}</span><span class="track"><i style="width:${v / max * 100}%;background:${colorFn(k)}"></i></span><span class="val">${money ? fmtCost(v) : Math.max(1, Math.round(v / total * 100)) + ' %'}</span></div>`).join('') || '<div class="note">Pas encore de données</div>';
+}
 async function renderTrack() {
   const el = $('#view-track');
   const ss = S.sessions;
-  const withCost = ss.filter(s => s.cost != null);
-  const byFolder = new Map();
-  for (const s of withCost) { const k = s.scratch ? 'Sans dossier' : s.folder; byFolder.set(k, (byFolder.get(k) || 0) + s.cost); }
-  const byModel = new Map();
-  for (const s of withCost) for (const [m, u] of Object.entries(s.modelUsage || {})) byModel.set(shortModel(m), (byModel.get(shortModel(m)) || 0) + (u.costUSD || 0));
-  const bars = (map, colorFn) => { const arr = [...map].sort((a, b) => b[1] - a[1]).slice(0, 8); const max = arr[0]?.[1] || 1; return arr.map(([k, v]) => `<div class="bar-row"><span class="lab">${esc(k)}</span><span class="track"><i style="width:${v / max * 100}%;background:${colorFn(k)}"></i></span><span class="val">${fmtCost(v)}</span></div>`).join('') || '<div class="note">Pas encore de données</div>'; };
+  const { byFolder, byModel } = usageMaps();
   const { key, dir } = S.sort;
   const rows = [...ss].sort((a, b) => ((a[key] ?? -1) > (b[key] ?? -1) ? 1 : -1) * dir);
   const th = (k, l, num) => `<th class="${num ? 'num' : ''}" data-sort="${k}">${l}${key === k ? (dir < 0 ? ' ↓' : ' ↑') : ''}</th>`;
@@ -754,15 +763,14 @@ async function renderTrack() {
       <div class="legend"><span><i style="background:#7C3AED"></i>Limite 5 h</span><span><i style="background:#3F3F46"></i>Limite semaine</span></div>
     </div>
     <div class="grid2">
-      <div class="card"><div class="card-head"><h2>Par dossier</h2><span class="tag">mesuré</span></div><div class="bars">${bars(byFolder, () => '#7C3AED')}</div></div>
-      <div class="card"><div class="card-head"><h2>Par modèle</h2><span class="tag">mesuré</span></div><div class="bars">${bars(byModel, MODEL_COLORS)}</div></div>
+      <div class="card"><div class="card-head"><h2>Par dossier</h2><span class="tag">part de ta conso</span></div><div class="bars">${usageBars(byFolder, () => '#7C3AED')}</div></div>
+      <div class="card"><div class="card-head"><h2>Par modèle</h2><span class="tag">part de ta conso</span></div><div class="bars">${usageBars(byModel, MODEL_COLORS)}</div></div>
     </div>
     <div class="card">
       <div class="card-head"><h2>Toutes les sessions</h2><span class="count">${ss.length}</span></div>
-      <p class="note">Montants en équivalent API, calculés par Claude Code. Avec un abonnement, ce n’est pas une facture mais ta consommation de quota.</p>
       <div style="overflow-x:auto"><table class="data"><thead><tr>
-        ${th('title', 'Session')}${th('folder', 'Dossier')}${th('model', 'Modèle')}${th('ctx', 'Contexte', 1)}${th('cost', 'Conso', 1)}${th('lastActivity', 'Activité', 1)}
-      </tr></thead><tbody>${rows.map(s => `<tr data-open="${s.id}"><td class="title">${esc(s.title)}</td><td>${esc(s.scratch ? 'Sans dossier' : s.folder)}</td><td>${esc(shortModel(s.model))}</td><td class="num">${fmtK(s.ctx)}</td><td class="num">${fmtCost(s.cost)}</td><td class="num">${ago(s.lastActivity)}</td></tr>`).join('')}</tbody></table></div>
+        ${th('title', 'Session')}${th('folder', 'Dossier')}${th('model', 'Modèle')}${th('ctx', 'Contexte', 1)}${th('lastActivity', 'Activité', 1)}
+      </tr></thead><tbody>${rows.map(s => `<tr data-open="${s.id}"><td class="title">${esc(s.title)}</td><td>${esc(s.scratch ? 'Sans dossier' : s.folder)}</td><td>${esc(shortModel(s.model))}</td><td class="num">${fmtK(s.ctx)}</td><td class="num">${ago(s.lastActivity)}</td></tr>`).join('')}</tbody></table></div>
     </div>
   </div>`;
   $$('th[data-sort]', el).forEach(h => h.onclick = () => { const k = h.dataset.sort; S.sort = { key: k, dir: S.sort.key === k ? -S.sort.dir : -1 }; renderTrack(); });
@@ -827,6 +835,11 @@ async function renderLibrary() {
       <div class="card-head"><h2>Affichage</h2></div>
       <label class="check"><input type="checkbox" id="showArchived"${S.state.showArchived ? ' checked' : ''}> Afficher les conversations archivées dans l’app Claude</label>
     </div>
+    <details class="card costs">
+      <summary class="card-head" style="margin:0;cursor:pointer"><h2>Coût équivalent API</h2><span class="count">afficher</span></summary>
+      <p class="note" style="margin-top:14px">Ce que coûteraient tes conversations au tarif de l’API, calculé par Claude Code. Avec un abonnement, ce n’est pas une facture : c’est seulement une mesure de ta consommation.</p>
+      <div class="grid2">${(() => { const { byFolder, byModel } = usageMaps(); return `<div><h3 class="sub-h">Par dossier</h3><div class="bars">${usageBars(byFolder, () => '#7C3AED', true)}</div></div><div><h3 class="sub-h">Par modèle</h3><div class="bars">${usageBars(byModel, MODEL_COLORS, true)}</div></div>`; })()}</div>
+    </details>
     <div class="card">
       <div class="card-head"><h2>Arrêter Claude Pilot</h2><button class="btn btn-sm" id="quitBtn">Arrêter</button></div>
       <p class="note" style="margin:0">Claude Pilot tourne en arrière-plan tant que tu ne l’arrêtes pas. Pour le rouvrir, relance l’app.</p>
