@@ -702,7 +702,7 @@ async function renderLibrary() {
         <li><b>Nouveau sujet</b> : nouvelle session plutôt que continuer une longue conversation.</li>
         <li><b>Longue session</b> : « Compacter » (/compact) garde l’essentiel et allège chaque message.</li>
         <li><b>Demande cadrée</b> : dis-lui quel fichier regarder. L’option « Cadrer la demande » l’ajoute pour toi.</li>
-        <li><b>Opus</b> seulement pour les vrais casse-têtes. Haiku et Sonnet suffisent pour le reste.</li>
+        <li><b>Opus</b> pour tout ce qui touche au code. Haiku et Sonnet suffisent pour les questions, petites modifs et textes.</li>
       </ul>
     </div>
     <div class="card">
@@ -987,8 +987,8 @@ function renderInfo() {
       </div>
       <div class="models">
         <div class="model"><b>Haiku</b><span>Rapide et léger : petites modifs, questions.</span><i style="width:25%"></i></div>
-        <div class="model"><b>Sonnet</b><span>Le quotidien : bugs, fonctionnalités, contenu.</span><i style="width:55%"></i></div>
-        <div class="model"><b>Opus</b><span>Les vrais casse-têtes : architecture, bugs introuvables.</span><i style="width:100%"></i></div>
+        <div class="model"><b>Sonnet</b><span>L’écriture : posts, mails, scripts, contenu.</span><i style="width:55%"></i></div>
+        <div class="model"><b>Opus</b><span>Tout le développement : bugs, fonctionnalités, analyse, architecture.</span><i style="width:100%"></i></div>
         <div class="note" style="margin:4px 0 0">La barre donne une idée du coût par message. L’<b>effort</b> règle combien Claude réfléchit avant de répondre.</div>
       </div>`)}
 
@@ -1030,7 +1030,8 @@ function renderInfo() {
         ${node(3, '', 'Claude peut le lire', 'Joins-le à un message : Claude l’ouvre si c’est utile.')}${arrow}
         ${node(4, '', 'Tu le retrouves', 'Page <b>Documents</b> : tous tes fichiers, classés par conversation.', 'hl')}
       </div>
-      <p class="note" style="margin:12px 0 0">À la différence des fichiers CLAUDE.md, ces documents ne sont pas renvoyés à chaque message : Claude ne les lit que quand tu les joins.</p>`)}
+      <p class="note" style="margin:12px 0 0">À la différence des fichiers CLAUDE.md, ces documents ne sont pas renvoyés à chaque message : Claude ne les lit que quand tu les joins.</p>
+      <div class="flow-back">${ic('file')} Clique sur un document, ou sur un fichier créé par Claude dans la conversation, pour l’afficher directement : page HTML, PDF, image, vidéo, texte… Les fichiers Word ou Excel s’ouvrent dans leur application.</div>`)}
 
     ${sec(7, 'Les pages', 'Tout est accessible depuis la barre de gauche.', `
       <div class="pages">

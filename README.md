@@ -7,7 +7,8 @@ Un tableau de bord pour piloter **Claude Code** sans gaspiller ton quota. Il tou
 - **Toutes tes conversations** Claude Code au même endroit : récentes, épinglées (y compris celles épinglées dans l'app Claude), classées par dossier, renommables.
 - **Discuter avec Claude** directement depuis le tableau de bord, en voyant ses étapes en direct : son plan, les fichiers qu'il lit et ceux qu'il modifie.
 - **Des documents rangés avec chaque conversation** : briefs, captures, PDF… Tu les ajoutes par glisser-déposer, tu les joins à un message pour que Claude les lise, et tu les retrouves tous dans la page Documents.
-- **Le bon modèle pour chaque tâche** : tu décris ta demande, Claude Pilot choisit le modèle (Haiku, Sonnet, Opus) et l'effort selon ton profil (Économie, Équilibré, Qualité).
+- **Une visionneuse intégrée** : pages HTML, PDF, images, vidéos, Markdown et textes s'affichent directement. Les fichiers créés par Claude sont cliquables dans la conversation.
+- **Le bon modèle pour chaque tâche** : tu décris ta demande, Claude Pilot choisit le modèle et l'effort selon ton profil (Économie, Équilibré, Qualité). Tout le développement passe par Opus, l'écriture par Sonnet, les petites tâches par Haiku.
 - **Tes limites et ta consommation** : limite 5 h, limite semaine, consommation par dossier et par modèle.
 - **Les bons réflexes** : alerte quand une conversation devient lourde, bouton « Compacter », analyse du poids de tes fichiers CLAUDE.md.
 - Une page **« Comment ça marche »** qui explique tout avec des schémas.
