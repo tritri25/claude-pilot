@@ -162,6 +162,7 @@ function md(src) {
     if ((m = line.match(/^\s*\d+[.)]\s+(.*)/))) { if (!list || list.t !== 'ol') { flushList(); list = { t: 'ol', items: [] }; } list.items.push(m[1]); continue; }
     flushList();
     if ((m = line.match(/^(#{1,4})\s+(.*)/))) { out.push(`<h3>${inline(m[2])}</h3>`); continue; }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { out.push('<hr>'); continue; }
     if (/^\u0000\d+\u0000$/.test(line.trim())) { out.push(line.trim()); continue; }
     if (line.trim() === '') { out.push(''); continue; }
     out.push(`<p>${inline(line)}</p>`);
@@ -212,6 +213,7 @@ const ICONS = {
   chev: '<path d="m9 6 6 6-6 6"/>',
   arrow: '<path d="M5 12h14M13 6l6 6-6 6"/>',
   check: '<path d="m5 12.5 4.5 4.5L19 7"/>',
+  download: '<path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19h14"/>',
   folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
   chat: '<path d="M4 5h16v11H9l-5 4z"/>',
   terminal: '<path d="m5 8 4 4-4 4M12 16h7"/><rect x="2" y="3" width="20" height="18" rx="3"/>',
@@ -933,6 +935,7 @@ function docRowHTML(key, d, { attachable } = {}) {
     <a class="doc-txt" data-file="${esc(d.path)}" title="Afficher"><span class="doc-n">${esc(d.name)}</span><span class="doc-m">${fmtSize(d.size)} · ${ago(d.mtime)}</span></a>
     <span class="doc-act">
       ${attachable ? `<button class="icon-btn${on ? ' on' : ''}" data-attach="${esc(d.name)}" title="${on ? 'Retirer du prochain message' : 'Joindre au prochain message'}">${ic('clip')}</button>` : ''}
+      <button class="icon-btn" data-docdl="${esc(d.path)}" title="Télécharger (copie dans Téléchargements)">${ic('download')}</button>
       <button class="icon-btn" data-docreveal="${esc(key)}" data-name="${esc(d.name)}" title="Afficher dans le dossier">${ic('folder')}</button>
       <button class="icon-btn" data-docdel="${esc(key)}" data-name="${esc(d.name)}" title="Supprimer">${ic('trash')}</button>
     </span>
@@ -1090,6 +1093,7 @@ async function openViewer(p, opt = {}) {
     <div class="viewer-head">
       <span class="doc-ic">${ic('file')}<small>${esc(ext.slice(0, 4).toUpperCase())}</small></span>
       <div class="viewer-t"><div class="doc-n">${esc(name)}</div><div class="doc-m">${esc(opt.sub || file.replace(window.PILOT_HOME, '~'))}</div></div>
+      ${file ? `<button class="btn btn-sm btn-primary" data-vact="dl" title="Copier dans ton dossier Téléchargements">${ic('download')} Télécharger</button>` : ''}
       <button class="btn btn-sm" data-vact="full" title="Plein écran (F)">${ic('expand')} Plein écran</button>
       ${file ? `<a class="btn btn-sm" href="${url}" target="_blank" rel="noopener">${ic('external')} Nouvel onglet</a>
       <button class="btn btn-sm" data-vact="app">Ouvrir avec l’app</button>
@@ -1104,6 +1108,7 @@ async function openViewer(p, opt = {}) {
     const a = e.target.closest('[data-vact]'); if (!a) return;
     if (a.dataset.vact === 'close') closeViewer();
     if (a.dataset.vact === 'full') toggleFull();
+    if (a.dataset.vact === 'dl') downloadFile(file);
     if (a.dataset.vact === 'app') api('/api/open-file', { path: file }).then(() => toast('Ouverture…'), err => toast(err.message));
     if (a.dataset.vact === 'reveal') api('/api/reveal-file', { path: file }).catch(err => toast(err.message));
   });
@@ -1122,6 +1127,10 @@ async function openViewer(p, opt = {}) {
     const big = text.length > 2e6;
     body.innerHTML = kind === 'md' && !big ? `<div class="md-view">${md(text)}</div>` : `<pre class="text-view">${esc(big ? text.slice(0, 2e6) + '\n…' : text)}</pre>`;
   } else body.innerHTML = `<div class="viewer-msg">${ic('file')}<b>Aperçu impossible pour ce type de fichier</b>Ouvre-le avec l’application prévue (Word, Excel, Keynote…).<button class="btn btn-primary" data-vact="app" style="margin-top:14px">Ouvrir avec l’app</button></div>`;
+}
+async function downloadFile(p) {
+  try { const j = await api('/api/download-file', { path: p }); toast(`Enregistré dans Téléchargements : ${j.name}`); }
+  catch (e) { toast(e.message); }
 }
 function closeViewer() { if (document.fullscreenElement) document.exitFullscreen().catch(() => {}); $('#viewer')?.remove(); }
 // Plein écran : la visionneuse prend toute la fenêtre, et tout l'écran si le navigateur le permet
@@ -1286,6 +1295,7 @@ document.addEventListener('click', e => {
   const at = e.target.closest('[data-attach]'); if (at) { toggleAttach(at.dataset.attach); return; }
   const ua = e.target.closest('[data-unattach]'); if (ua) { S.attach.splice(+ua.dataset.unattach, 1); renderAttach(); renderDocsPanel(); return; }
   const dd = e.target.closest('[data-docdel]'); if (dd) { deleteDoc(dd.dataset.docdel, dd.dataset.name); return; }
+  const dl = e.target.closest('[data-docdl]'); if (dl) { downloadFile(dl.dataset.docdl); return; }
   const dr = e.target.closest('[data-docreveal]'); if (dr) { api('/api/docs/reveal', { key: dr.dataset.docreveal, name: dr.dataset.name || '' }).catch(err => toast(err.message)); return; }
   const rn = e.target.closest('[data-rename]'); if (rn) { e.stopPropagation(); const box = rn.closest('[data-open], .s-head'); startRename(rn.dataset.rename, $('.conv-title, .t', box)); return; }
   const st = e.target.closest('.steps-head'); if (st) { const g = st.parentElement; g.classList.toggle('open'); const k = g.dataset.steps; g.classList.contains('open') ? S.openSteps.add(k) : S.openSteps.delete(k); return; }

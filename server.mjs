@@ -833,6 +833,20 @@ const server = http.createServer(async (req, res) => {
       } else reveal(real); // ouvre avec l'application par défaut
       return send(res, 200, { ok: true });
     }
+    // Télécharger : copie le fichier dans le dossier Téléchargements (sans jamais écraser un fichier existant)
+    if (p === '/api/download-file' && req.method === 'POST') {
+      const { path: f } = await body(req);
+      const real = f && canView(f);
+      if (!real || !fs.statSync(real).isFile()) return send(res, 404, { error: 'Fichier introuvable, ou hors des dossiers de tes conversations' });
+      const dir = path.join(HOME, 'Downloads'); fs.mkdirSync(dir, { recursive: true });
+      const ext = path.extname(real), stem = path.basename(real, ext);
+      for (let i = 1; i < 1000; i++) {
+        const dest = path.join(dir, i === 1 ? stem + ext : `${stem} (${i})${ext}`);
+        try { fs.copyFileSync(real, dest, fs.constants.COPYFILE_EXCL); return send(res, 200, { ok: true, dest, name: path.basename(dest) }); }
+        catch (e) { if (e.code !== 'EEXIST') return send(res, 500, { error: 'Copie impossible : ' + e.message }); }
+      }
+      return send(res, 500, { error: 'Trop de fichiers du même nom dans Téléchargements' });
+    }
     if (p === '/api/quit' && req.method === 'POST') {
       send(res, 200, { ok: true });
       for (const r of runs.values()) if (!r.ended) killGroup(r.proc, 'SIGTERM');
