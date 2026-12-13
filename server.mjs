@@ -87,13 +87,15 @@ function findClaudeBin() {
 // Sous Windows, une installation npm donne un « claude.cmd » : on lance directement son script Node
 // (lancer un .cmd demanderait un shell, et donc de protéger chaque argument).
 function claudeCommand(args) {
+  // L'app Claude met Claude Code à jour et efface l'ancienne version : on recherche le bon programme à chaque lancement
+  CLAUDE_BIN = findClaudeBin();
   if (IS_WIN && /\.(cmd|bat)$/i.test(CLAUDE_BIN)) {
     const cli = path.join(path.dirname(CLAUDE_BIN), 'node_modules', '@anthropic-ai', 'claude-code', 'cli.js');
     if (fs.existsSync(cli)) return [process.execPath, [cli, ...args]];
   }
   return [CLAUDE_BIN, args];
 }
-const CLAUDE_BIN = findClaudeBin();
+let CLAUDE_BIN = findClaudeBin();
 
 // Environnement propre : on retire ce qui viendrait d'une session Claude parente.
 function cleanEnv() {
