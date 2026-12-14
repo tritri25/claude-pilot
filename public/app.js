@@ -183,6 +183,16 @@ async function loadSessions() {
   try {
     const j = await api('/api/sessions');
     S.sessions = j.sessions; S.scan = j.scan; S.recentFolders = j.recentFolders || []; S.quota = j.quota;
+    // Travail fini côté serveur mais la page a raté la fin (connexion coupée) : on débloque l'affichage
+    for (const [k, live] of S.live) {
+      if (!live.running || !live.runId || !live.sessionId || Date.now() - (live.startedAt || 0) < 20000) continue;
+      const ss = j.sessions.find(s => s.id === live.sessionId); if (!ss || ss.running) continue;
+      live.running = live.thinking = live.stopping = false; live.es?.close(); S.live.delete(k);
+      const back = (live.queue || []).splice(0);
+      if (S.current === live.sessionId && S.view === 'session') openSession(live.sessionId); else renderComposerState();
+      const ta = $('#prompt'); // les messages en attente reviennent dans la zone de saisie : rien ne part tout seul, rien n'est perdu
+      if (back.length && ta && S.current === live.sessionId) { ta.value = [...back.map(m => m.text), ta.value].filter(Boolean).join('\n\n'); autoGrow(ta); }
+    }
     // une conversation qui travaillait et qui s'arrête → terminée (vert)
     const now = new Set(S.sessions.filter(isRunning).map(s => s.id));
     for (const id of S.wasRunning) if (!now.has(id)) markDone(id);
