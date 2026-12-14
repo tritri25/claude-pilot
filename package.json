@@ -1,6 +1,6 @@
 {
   "name": "claude-pilot",
-  "version": "1.9.10",
+  "version": "1.9.11",
   "description": "Dashboard local pour piloter Claude Code sans gaspiller son quota",
   "type": "module",
   "scripts": {

@@ -103,9 +103,9 @@ function loadDone() { try { return new Set(JSON.parse(localStorage.getItem('pilo
 function saveDone() { try { localStorage.setItem('pilot-done', JSON.stringify([...S.done].slice(-200))); } catch {} }
 function markDone(id) {
   if (!id) return;
+  // déjà sous tes yeux (conversation ouverte, fenêtre visible) : pas de vert, tu as vu la fin
+  if (S.view === 'session' && S.current === id && document.visibilityState === 'visible') { if (S.done.delete(id)) saveDone(); renderSide(); return; }
   S.done.add(id); saveDone();
-  // déjà sous tes yeux : le vert reste quelques secondes puis disparaît
-  if (S.view === 'session' && S.current === id) setTimeout(() => { S.done.delete(id); saveDone(); renderSide(); }, 8000);
   renderSide();
 }
 
