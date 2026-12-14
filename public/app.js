@@ -39,7 +39,13 @@ const ROUTES = {
   qualite: { petit: ['sonnet', 'low', 'off'], question: ['sonnet', 'medium', 'off'], contenu: ['sonnet', 'high', 'léger'], bug: ['opus', 'medium', 'on'], feature: ['opus', 'high', 'on'], analyse: ['opus', 'high', 'on'], debug: ['opus', 'xhigh', 'on'], archi: ['opus', 'xhigh', 'on'] , web: ['opus', 'high', 'on']},
 };
 // Modèle et effort réellement utilisés : ce que tu as choisi dans Réglages, sinon la valeur d'origine du profil
+// Tâches perso (Réglages) : { id: 'u-…', label, hint (mots-clés), model, effort }, mêmes pour tous les profils
+const userTasks = () => S.state.userTasks || [];
+const allTasks = () => TASKS.concat(userTasks());
 function route(profile, task) {
+  const u = userTasks().find(t => t.id === task);
+  if (u) return [u.model, u.effort, 'off', false];
+  if (!ROUTES[profile][task]) task = 'question';
   const [m, e, th] = ROUTES[profile][task];
   const c = S.state.customRoutes?.[profile]?.[task];
   return [c?.[0] || m, c?.[1] || e, th, !!c];
@@ -74,6 +80,7 @@ const SCOPE_TEXT = "\n\nPérimètre : travaille uniquement sur les fichiers néc
 function detectTask(text) {
   const t = (text || '').toLowerCase();
   if (!t.trim()) return null;
+  for (const u of userTasks()) if (String(u.hint || '').toLowerCase().split(',').map(k => k.trim()).some(k => k && t.includes(k))) return u.id;
   if (/archi|refacto|refonte|restructur|migr(er|ation)|toute l'app/.test(t)) return 'archi';
   if (/(comprends pas|aucune idée|bizarre|introuvable|toujours pas|depuis des heures|intermittent)/.test(t)) return 'debug';
   if (/bug|erreur|error|crash|marche pas|fonctionne pas|cass|corrige|fix|plante/.test(t)) return 'bug';
@@ -375,7 +382,7 @@ function composerHTML({ withFolder, placeholder, sendLabel }) {
     </div>
     <div class="opts${c.open ? '' : ' hidden'}" id="opts">
       <div class="row">
-        <label class="sel">Tâche <select id="taskSel"><option value="">Détection auto</option>${TASKS.map(t => `<option value="${t.id}"${c.task === t.id ? ' selected' : ''}>${esc(t.label)}</option>`).join('')}</select></label>
+        <label class="sel">Tâche <select id="taskSel"><option value="">Détection auto</option>${allTasks().map(t => `<option value="${t.id}"${c.task === t.id ? ' selected' : ''}>${esc(t.label)}</option>`).join('')}</select></label>
         <label class="sel">Modèle <select id="modelSel"><option value="">Auto</option>${Object.entries(MODEL_NAMES).map(([k, v]) => `<option value="${k}"${c.model === k ? ' selected' : ''}>${v}</option>`).join('')}</select></label>
         <label class="sel">Effort <select id="effortSel"><option value="">Auto</option>${Object.entries(EFFORTS).map(([k, v]) => `<option value="${k}"${c.effort === k ? ' selected' : ''}>${v}</option>`).join('')}</select></label>
         <label class="sel">Permissions <select id="permSel">${PERMS.map(([k, v]) => `<option value="${k}"${S.state.permissionMode === k ? ' selected' : ''}>${v}</option>`).join('')}</select></label>
@@ -404,7 +411,7 @@ function updateReco() {
   const manual = S.composer.model || S.composer.effort || S.composer.task;
   lab.innerHTML = m ? `${MODEL_NAMES[m]} · effort ${EFFORTS[e].toLowerCase()} <small>${manual ? 'manuel' : 'auto'}</small>` : 'Auto <small>selon ta demande</small>';
   const why = $('#why');
-  if (why) why.innerHTML = r ? `<b>${esc(TASKS.find(t => t.id === r.task).label)}</b> : ${WHY[r.task]}` : 'Décris ta tâche : le modèle et l’effort sont choisis selon ton profil (' + esc(PROFILES.find(p => p.id === S.state.profile).label) + ').';
+  if (why) why.innerHTML = r ? `<b>${esc(allTasks().find(t => t.id === r.task)?.label || '')}</b> : ${WHY[r.task] || 'Ta tâche perso : le modèle et l’effort que tu as choisis.'}` : 'Décris ta tâche : le modèle et l’effort sont choisis selon ton profil (' + esc(PROFILES.find(p => p.id === S.state.profile).label) + ').';
   const sess = S.current && byId(S.current);
   const wl = $('#warnLine');
   if (wl) {
@@ -904,11 +911,18 @@ async function renderLibrary() {
       <div class="card-head"><h2>Profil</h2><div class="seg" id="profileSeg">${PROFILES.map(x => `<button data-profile="${x.id}" class="${p === x.id ? 'on' : ''}">${x.label}</button>`).join('')}</div></div>
       <p class="note">Choisis le modèle et l’effort utilisés pour chaque type de tâche. Tes choix sont gardés pour ce profil.${S.state.customRoutes?.[p] && Object.keys(S.state.customRoutes[p]).length ? ` <button class="link-btn" id="resetRoutes" style="padding:0">Rétablir les réglages d’origine</button>` : ''}</p>
       <table class="data router"><thead><tr><th>Tâche</th><th>Modèle</th><th>Effort</th><th>Commande Terminal</th></tr></thead><tbody>
-      ${TASKS.map(t => { const [m, e, , custom] = route(p, t.id); const cmd = `claude --model ${m} --effort ${e}`; return `<tr><td>${esc(t.label)}${custom ? ' <span class="chip accent">modifié</span>' : ''}<div class="hint">${esc(t.hint)}</div></td>
+      ${allTasks().map(t => { const [m, e, , custom] = route(p, t.id); const mine = t.id.startsWith('u-'); const cmd = `claude --model ${m} --effort ${e}`; return `<tr><td>${esc(t.label)}${custom ? ' <span class="chip accent">modifié</span>' : ''}${mine ? ` <span class="chip accent">perso</span> <button class="link-btn" data-deltask="${t.id}" style="padding:0">Supprimer</button>` : ''}<div class="hint">${esc(mine ? (t.hint ? 'Mots-clés : ' + t.hint : 'À choisir dans « Tâche »') : t.hint)}</div></td>
         <td><select class="route-sel" data-route="${t.id}" data-part="0">${Object.entries(MODEL_NAMES).map(([k, v]) => `<option value="${k}"${k === m ? ' selected' : ''}>${v}</option>`).join('')}</select></td>
         <td><select class="route-sel" data-route="${t.id}" data-part="1">${Object.entries(EFFORTS).map(([k, v]) => `<option value="${k}"${k === e ? ' selected' : ''}>${v}</option>`).join('')}</select></td>
         <td><code>${cmd}</code> <button class="icon-btn" data-copy="${cmd}" title="Copier">${ic('check')}</button></td></tr>`; }).join('')}
       </tbody></table>
+      <form class="add-task" id="addTask">
+        <input id="atLabel" placeholder="Nouvelle tâche (ex. Montage vidéo)" maxlength="40" required>
+        <input id="atHint" placeholder="Mots-clés, séparés par des virgules (facultatif)" maxlength="200">
+        <select id="atModel">${Object.entries(MODEL_NAMES).map(([k, v]) => `<option value="${k}"${k === 'opus' ? ' selected' : ''}>${v}</option>`).join('')}</select>
+        <select id="atEffort">${Object.entries(EFFORTS).map(([k, v]) => `<option value="${k}"${k === 'medium' ? ' selected' : ''}>${v}</option>`).join('')}</select>
+        <button class="btn btn-sm" type="submit">Ajouter</button>
+      </form>
     </div>
     <div class="card">
       <div class="card-head"><h2>Compactage automatique</h2><select id="autoCompactSel">${[[0, 'Désactivé'], [150000, 'À 150k'], [200000, 'À 200k'], [250000, 'À 250k'], [300000, 'À 300k']].map(([v, l]) => `<option value="${v}"${+(S.state.autoCompact ?? 250000) === v ? ' selected' : ''}>${l}</option>`).join('')}</select></div>
@@ -949,8 +963,17 @@ async function renderLibrary() {
   </div>`;
   $$('#profileSeg button', el).forEach(b => b.onclick = () => setProfile(b.dataset.profile));
   $('#autoCompactSel', el).onchange = e => { S.state.autoCompact = +e.target.value; api('/api/state', { autoCompact: S.state.autoCompact }); toast(+e.target.value ? 'Compactage automatique ' + e.target.selectedOptions[0].text.toLowerCase() : 'Compactage automatique désactivé'); };
+  const saveTasks = (list, msg) => { S.state.userTasks = list; api('/api/state', { userTasks: list }).then(() => toast(msg), e => toast(e.message)); renderLibrary(); };
+  $('#addTask', el).onsubmit = ev => {
+    ev.preventDefault();
+    const label = $('#atLabel', el).value.trim(); if (!label) return;
+    saveTasks([...userTasks(), { id: 'u-' + Date.now().toString(36), label, hint: $('#atHint', el).value.trim(), model: $('#atModel', el).value, effort: $('#atEffort', el).value }], 'Tâche ajoutée');
+  };
+  $$('[data-deltask]', el).forEach(b => b.onclick = () => saveTasks(userTasks().filter(t => t.id !== b.dataset.deltask), 'Tâche supprimée'));
   $$('.route-sel', el).forEach(sel => sel.onchange = () => {
-    const task = sel.dataset.route, [m0, e0] = ROUTES[p][task];
+    const task = sel.dataset.route;
+    if (task.startsWith('u-')) return saveTasks(userTasks().map(t => t.id === task ? { ...t, [+sel.dataset.part ? 'effort' : 'model']: sel.value } : t), 'Réglage enregistré');
+    const [m0, e0] = ROUTES[p][task];
     const cur = route(p, task); cur[+sel.dataset.part] = sel.value;
     const all = { ...(S.state.customRoutes || {}) }; all[p] = { ...(all[p] || {}) };
     if (cur[0] === m0 && cur[1] === e0) delete all[p][task]; else all[p][task] = [cur[0], cur[1]];
