@@ -1391,7 +1391,7 @@ document.addEventListener('click', e => {
   const nw = e.target.closest('[data-newin]'); if (nw) { newSession(nw.dataset.newin); return; }
   const op = e.target.closest('[data-open]'); if (op) { openSession(op.dataset.open); return; }
   const fd = e.target.closest('[data-folder]'); if (fd) { const k = fd.dataset.folder; S.openFolders.has(k) ? S.openFolders.delete(k) : S.openFolders.add(k); renderSide(); return; }
-  const nv = e.target.closest('.nav-item'); if (nv) { show(nv.dataset.view); return; }
+  const nv = e.target.closest('.nav-item'); if (nv?.dataset.view) { show(nv.dataset.view); return; }
 });
 document.addEventListener('dblclick', e => {
   const c = e.target.closest('.conv[data-open]'); if (c) startRename(c.dataset.open, $('.conv-title', c));
