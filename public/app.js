@@ -459,6 +459,9 @@ function toggleDictation() {
   // le micro rouge qui pulse suffit à montrer que la dictée écoute
   try { rec.start(); $('#micBtn')?.classList.add('rec'); } catch { rec = null; }
 }
+// À l'envoi : on coupe la dictée et on jette ce qu'elle n'a pas encore écrit,
+// sinon son dernier résultat remettrait le message dans la zone de saisie.
+function stopDictation() { if (rec) { rec.onresult = null; try { rec.abort(); } catch {} } }
 function autoGrow(ta) { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 260) + 'px'; }
 
 // ================== Envoi / exécution ==================
@@ -467,6 +470,7 @@ async function send(forcedPrompt, opt = {}) {
   const sid = 'sessionId' in opt ? opt.sessionId : S.current;
   const viewing = sid === S.current;
   const ta = viewing ? $('#prompt') : null;
+  if (ta) stopDictation();
   const text = forcedPrompt ?? ta?.value.trim();
   if (!text) return;
   const key = sid || 'draft';
