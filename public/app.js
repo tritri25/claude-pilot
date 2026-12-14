@@ -420,6 +420,7 @@ function bindComposer(root) {
   $('#scopeChk', root).onchange = e => { S.composer.scope = e.target.checked; };
   $('#sendBtn', root).onclick = () => send();
   $('#micBtn', root).onclick = () => toggleDictation();
+  if (dict) $('#micBtn', root).classList.add('rec'); // la dictée continue quand l'écran se redessine
   $('#attachInput', root).onchange = e => { const f = [...e.target.files]; e.target.value = ''; uploadFiles(f, { attach: true }); };
   renderAttach();
   $('#stopBtn', root).onclick = stopRun;
@@ -437,31 +438,46 @@ function bindFolderSelect(root) {
     } else S.draftCwd = e.target.value;
   };
 }
-// Dictée vocale : ta voix devient du texte dans la zone de saisie (reconnaissance vocale du navigateur)
-let rec = null;
+// Dictée vocale : ta voix devient du texte dans la zone de saisie (reconnaissance vocale du navigateur).
+// - elle reste allumée jusqu'à ce que tu recliques sur le micro (Chrome la coupe après un silence : on la relance) ;
+// - après un envoi, elle n'écrit plus que les nouveaux mots (le message envoyé ne revient pas) ;
+// - si le texte change sans elle (envoi, message en attente remis, frappe), elle repart de ce texte sans le doubler.
+let dict = null;
 function toggleDictation() {
+  if (!(window.SpeechRecognition || window.webkitSpeechRecognition)) { toast('La dictée n’est pas disponible dans ce navigateur : utilise Chrome, Edge ou Safari'); return; }
+  if (dict) { dict.userStop = true; try { dict.rec.abort(); } catch {} return; }
+  dict = { userStop: false, quick: 0 };
+  startRec(dict);
+}
+function startRec(d) {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SR) { toast('La dictée n’est pas disponible dans ce navigateur : utilise Chrome, Edge ou Safari'); return; }
-  if (rec) { rec.stop(); return; }
-  const ta = $('#prompt'); if (!ta) return;
-  const base = ta.value.trim() ? ta.value.replace(/\s*$/, ' ') : '';
-  rec = new SR(); rec.lang = 'fr-FR'; rec.continuous = true; rec.interimResults = true;
+  const ta = $('#prompt');
+  Object.assign(d, { base: ta?.value.trim() ? ta.value.replace(/\s*$/, ' ') : (ta?.value || ''), said: '', skip: 0, n: 0, last: ta?.value ?? '', started: Date.now() });
+  const rec = d.rec = new SR(); rec.lang = 'fr-FR'; rec.continuous = true; rec.interimResults = true;
   rec.onresult = e => {
+    if (dict !== d || d.rec !== rec) return;
+    const t = $('#prompt'); if (!t) return;
+    if (t.value !== d.last) { // le texte a changé sans la dictée
+      if (d.said && t.value.endsWith(d.said)) d.base = t.value.slice(0, -d.said.length);
+      else { d.base = t.value.trim() ? t.value.replace(/\s*$/, ' ') : ''; d.skip = d.n; }
+    }
     let fin = '', tmp = '';
-    for (const r of e.results) (r.isFinal ? (fin += r[0].transcript) : (tmp += r[0].transcript));
-    ta.value = base + fin + tmp; autoGrow(ta); updateReco();
+    for (let i = d.skip; i < e.results.length; i++) { const r = e.results[i]; r.isFinal ? (fin += r[0].transcript) : (tmp += r[0].transcript); }
+    d.said = fin + tmp; d.n = e.results.length;
+    t.value = d.last = d.base + d.said; autoGrow(t); updateReco();
   };
   rec.onerror = e => {
-    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') toast('Autorise le micro pour Claude Pilot dans ton navigateur');
-    else if (e.error !== 'aborted' && e.error !== 'no-speech') toast('Dictée interrompue (' + e.error + ')');
+    if (['not-allowed', 'service-not-allowed', 'audio-capture'].includes(e.error)) { d.fatal = true; toast(e.error === 'audio-capture' ? 'Aucun micro trouvé' : 'Autorise le micro pour Claude Pilot dans ton navigateur'); }
   };
-  rec.onend = () => { rec = null; $('#micBtn')?.classList.remove('rec'); $('#prompt')?.focus(); };
-  // le micro rouge qui pulse suffit à montrer que la dictée écoute
-  try { rec.start(); $('#micBtn')?.classList.add('rec'); } catch { rec = null; }
+  rec.onend = () => {
+    if (dict !== d) return;
+    d.quick = Date.now() - d.started < 2000 ? d.quick + 1 : 0;
+    if (!d.userStop && !d.fatal && d.quick < 4) { try { startRec(d); return; } catch {} }
+    if (!d.userStop && !d.fatal) toast('La dictée s’est arrêtée : reclique sur le micro');
+    dict = null; $('#micBtn')?.classList.remove('rec');
+  };
+  try { rec.start(); $('#micBtn')?.classList.add('rec'); } catch { dict = null; $('#micBtn')?.classList.remove('rec'); }
 }
-// À l'envoi : on coupe la dictée et on jette ce qu'elle n'a pas encore écrit,
-// sinon son dernier résultat remettrait le message dans la zone de saisie.
-function stopDictation() { if (rec) { rec.onresult = null; try { rec.abort(); } catch {} } }
 function autoGrow(ta) { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 260) + 'px'; }
 
 // ================== Envoi / exécution ==================
@@ -470,7 +486,6 @@ async function send(forcedPrompt, opt = {}) {
   const sid = 'sessionId' in opt ? opt.sessionId : S.current;
   const viewing = sid === S.current;
   const ta = viewing ? $('#prompt') : null;
-  if (ta) stopDictation();
   const text = forcedPrompt ?? ta?.value.trim();
   if (!text) return;
   const key = sid || 'draft';
