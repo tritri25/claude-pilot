@@ -836,6 +836,16 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { ok: true });
     }
     // Télécharger : copie le fichier dans le dossier Téléchargements (sans jamais écraser un fichier existant)
+    // Modifier un document texte (Markdown, texte, HTML…) depuis la visionneuse : uniquement un fichier existant
+    if (p === '/api/save-file' && req.method === 'POST') {
+      const { path: f, text } = await body(req);
+      const real = f && canView(f);
+      if (!real || !fs.statSync(real).isFile()) return send(res, 404, { error: 'Fichier introuvable, ou hors des dossiers de tes conversations' });
+      if (typeof text !== 'string') return send(res, 400, { error: 'Texte manquant' });
+      if (!/\.(md|markdown|txt|csv|tsv|json|html?|svg|css|js|mjs|ts|py|sh|ya?ml|toml|xml|srt|vtt|log)$/i.test(real)) return send(res, 400, { error: 'Ce type de fichier ne se modifie pas ici' });
+      fs.writeFileSync(real, text);
+      return send(res, 200, { ok: true });
+    }
     if (p === '/api/download-file' && req.method === 'POST') {
       const { path: f } = await body(req);
       const real = f && canView(f);

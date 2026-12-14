@@ -305,7 +305,10 @@ function glide(box, target, key) {
 }
 
 // ================== Navigation ==================
+// La dictée s'arrête quand tu changes de conversation ou de page
+function stopDictation() { if (dict) { dict.userStop = true; try { dict.rec.abort(); } catch {} } }
 function show(view) {
+  if (view !== 'session' && view !== S.view) stopDictation();
   S.view = view;
   for (const v of ['home', 'session', 'track', 'library', 'info', 'docs']) $('#view-' + v).classList.toggle('hidden', v !== view);
   // un seul composer dans la page à la fois (les #prompt sont uniques)
@@ -321,7 +324,7 @@ function show(view) {
   renderSide();
 }
 async function openSession(id) {
-  if (S.current !== id) S.attach = [];
+  if (S.current !== id) { S.attach = []; stopDictation(); }
   if (S.done.delete(id)) saveDone();
   S.current = id; S.draftCwd = null; S.composer.open = false;
   const old = S.live.get(id); if (old && !old.running) S.live.delete(id);
@@ -333,6 +336,7 @@ async function openSession(id) {
   }
 }
 function newSession(cwd) {
+  stopDictation();
   S.current = null; S.composer.open = false; S.attach = []; S.draftDocsKey = null;
   S.draftCwd = cwd || S.state.lastCwd || knownFolders()[0]?.cwd || '';
   show('session');
@@ -1138,6 +1142,7 @@ async function openViewer(p, opt = {}) {
       <span class="doc-ic">${ic('file')}<small>${esc(ext.slice(0, 4).toUpperCase())}</small></span>
       <div class="viewer-t"><div class="doc-n">${esc(name)}</div><div class="doc-m">${esc(opt.sub || file.replace(window.PILOT_HOME, '~'))}</div></div>
       ${file ? `<button class="btn btn-sm btn-primary" data-vact="dl" title="Copier dans ton dossier Téléchargements">${ic('download')} Télécharger</button>` : ''}
+      ${file && /^(md|text|page)$/.test(kind) && ext !== 'htm' ? `<button class="btn btn-sm" data-vact="edit" title="Modifier ce document">${ic('pencil')} Modifier</button>` : ''}
       <button class="btn btn-sm" data-vact="full" title="Plein écran (F)">${ic('expand')} Plein écran</button>
       ${file ? `<a class="btn btn-sm" href="${url}" target="_blank" rel="noopener">${ic('external')} Nouvel onglet</a>
       <button class="btn btn-sm" data-vact="app">Ouvrir avec l’app</button>
@@ -1153,6 +1158,7 @@ async function openViewer(p, opt = {}) {
     if (a.dataset.vact === 'close') closeViewer();
     if (a.dataset.vact === 'full') toggleFull();
     if (a.dataset.vact === 'dl') downloadFile(file);
+    if (a.dataset.vact === 'edit') editDoc(file, $('.viewer-body', box), () => openViewer(p, opt));
     if (a.dataset.vact === 'app') api('/api/open-file', { path: file }).then(() => toast('Ouverture…'), err => toast(err.message));
     if (a.dataset.vact === 'reveal') api('/api/reveal-file', { path: file }).catch(err => toast(err.message));
   });
@@ -1171,6 +1177,19 @@ async function openViewer(p, opt = {}) {
     const big = text.length > 2e6;
     body.innerHTML = kind === 'md' && !big ? `<div class="md-view">${md(text)}</div>` : `<pre class="text-view">${esc(big ? text.slice(0, 2e6) + '\n…' : text)}</pre>`;
   } else body.innerHTML = `<div class="viewer-msg">${ic('file')}<b>Aperçu impossible pour ce type de fichier</b>Ouvre-le avec l’application prévue (Word, Excel, Keynote…).<button class="btn btn-primary" data-vact="app" style="margin-top:14px">Ouvrir avec l’app</button></div>`;
+}
+// Modifier un document : le texte brut dans une grande zone, puis Enregistrer (ou Annuler)
+async function editDoc(file, body, reopen) {
+  let text; try { const r = await fetch(viewUrl(file)); if (!r.ok) throw 0; text = await r.text(); } catch { toast('Impossible de lire ce fichier'); return; }
+  body.className = 'viewer-body kind-edit';
+  body.innerHTML = `<div class="doc-edit"><textarea spellcheck="true"></textarea>
+    <div class="doc-edit-bar"><span class="note">Modifie le texte, puis enregistre.</span><button class="btn btn-sm" data-ed="cancel">Annuler</button><button class="btn btn-sm btn-primary" data-ed="save">${ic('check')} Enregistrer</button></div></div>`;
+  const ta = $('textarea', body); ta.value = text; ta.focus();
+  $('[data-ed="cancel"]', body).onclick = reopen;
+  $('[data-ed="save"]', body).onclick = async () => {
+    try { await api('/api/save-file', { path: file, text: ta.value }); toast('Document enregistré'); reopen(); }
+    catch (e) { toast(e.message); }
+  };
 }
 async function downloadFile(p) {
   try { const j = await api('/api/download-file', { path: p }); toast(`Enregistré dans Téléchargements : ${j.name}`); }

@@ -472,3 +472,11 @@ a.group-t:hover { color: var(--accent-dark); }
 .msg-copy:hover { background: var(--hover); color: var(--ink-2); }
 .msg.user .msg-copy { display: flex; margin-left: auto; }
 .msg .bubble { user-select: text; -webkit-user-select: text; }
+
+/* Modification d'un document dans la visionneuse */
+.viewer-body.kind-edit { padding: 16px; }
+.doc-edit { flex: 1; display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+.doc-edit textarea { flex: 1; min-height: 0; resize: none; border: 1px solid var(--line); border-radius: var(--r-md); padding: 18px 20px; background: #fff; font-family: var(--mono); font-size: 13.5px; line-height: 1.6; color: var(--ink); outline: none; }
+.doc-edit textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.doc-edit-bar { display: flex; align-items: center; gap: 8px; }
+.doc-edit-bar .note { flex: 1; margin: 0; }
