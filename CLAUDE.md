@@ -1,0 +1,22 @@
+# Claude Pilot
+
+Tableau de bord local pour piloter Claude Code sans gaspiller son quota. Interface en français, pour un utilisateur non technicien.
+
+## Règles à toujours suivre
+- **Chaque modification est publiée sans demander** : augmenter `version` dans `package.json`, puis `npm run release -- "Version X.Y.Z : résumé"` (commit, push, release GitHub avec les zips Mac + Windows), puis réinstaller l'app dans `/Applications`, et copier `dist/*.zip` dans `~/Downloads`.
+- **Si cette conversation tourne depuis Claude Pilot** (voir `/api/runs` sur le port 4747) : ne jamais arrêter le serveur. Remplacer le `.app` sur place (copie sous `.Claude Pilot.new.app`, puis renommage) et demander à l'utilisateur de redémarrer (Réglages → Arrêter, puis rouvrir l'app).
+- Tester sur le **port 4848** avec un `PILOT_DATA` temporaire, jamais sur les vraies données.
+- Vérifier `git status` avant de modifier : d'autres sessions travaillent parfois sur le dépôt.
+- Toujours garder Mac **et** Windows.
+- Opus pour le développement, la recherche et l'usage du navigateur.
+- Style : neutre (inspiré de Digifox), accent violet `#7C3AED`, mascotte Pilo. Uniquement l'essentiel à l'écran.
+
+## Structure
+- `server.mjs` : serveur Node sans dépendance, uniquement sur localhost:4747. Lance `claude -p --output-format stream-json` et renvoie le flux au navigateur (SSE). Sécurité : jeton `x-pilot-token`, vérification de l'origine et du Host.
+- `public/` : front en JavaScript « vanilla » (`app.js`, `styles.css`, `index.html`).
+- `scripts/build.mjs` (app Mac `.app` + lanceur Windows) et `scripts/release.mjs`.
+- Données : `PILOT_DATA`, sinon `data/` s'il existe, sinon `~/Library/Application Support/Claude Pilot` (Windows : `%APPDATA%\Claude Pilot`).
+- Claude Code : le binaire fourni par l'app Claude (`~/Library/Application Support/Claude/claude-code/<version>/…`), recherché à chaque lancement car l'app Claude efface les anciennes versions.
+
+## Fonctionnalités clés
+Routeur modèle/effort par type de tâche (Réglages), étapes de Claude en direct, file d'attente des messages, Stop (arrêt forcé), dictée vocale, Documents par conversation (Claude y range ses fichiers importants), visionneuse + téléchargement, épingles, renommage, page « Comment ça marche », compactage automatique (Essentiel.md puis /compact au-delà du seuil réglé).

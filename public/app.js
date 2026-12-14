@@ -515,7 +515,7 @@ async function send(forcedPrompt, opt = {}) {
   if (!sid) { S.state.lastCwd = cwd; api('/api/state', { lastCwd: cwd }); }
   // on garde à l'écran ce qui a déjà été échangé pendant cette visite
   const userItem = { role: 'user', text, attach: att.map(a => a.path) };
-  const live = { startedAt: Date.now(), running: true, thinking: true, items: [...(prev?.items || []), userItem], runId: null, sessionId: sid, cwd };
+  const live = { startedAt: Date.now(), running: true, thinking: true, items: [...(prev?.items || []), userItem], runId: null, sessionId: sid, cwd, auto: opt.auto };
   S.live.set(key, live);
   if (viewing && S.view !== 'session') { S.draftCwd = cwd; show('session'); renderSessionView(); }
   if (viewing) { renderMsgs(true); renderComposerState(); } else renderSide();
@@ -568,7 +568,8 @@ function follow(live, key) {
       if (live.queue?.length && (!live.stopping || live.sendQueueAfterStop)) {
         const q = live.queue.splice(0), last = q[q.length - 1];
         setTimeout(() => send(q.map(m => m.text).join('\n\n'), { sessionId: live.sessionId, cwd: live.cwd, model: last.model, effort: last.effort, attach: q.flatMap(m => m.attach || []), fromQueue: true }), 300);
-      } else markDone(live.sessionId); setTimeout(loadSessions, 600); renderComposerState(); refreshDocsAfterRun(live); }
+      } else markDone(live.sessionId);
+      setTimeout(() => loadSessions().then(() => { if (!live.stopping && !live.queue?.length) autoCompact(live); }), 600); renderComposerState(); refreshDocsAfterRun(live); }
     const showing = (S.current && S.current === live.sessionId) || (!S.current && key === 'draft');
     if (showing && S.view === 'session') renderMsgs();
   };
@@ -576,6 +577,19 @@ function follow(live, key) {
 }
 // « Stop » : Claude s'arrête pour de bon (la file d'attente ne part pas).
 // « Envoyer maintenant » (sendNow) : Claude s'arrête puis reçoit aussitôt les messages en attente.
+// Compactage automatique : au-delà du seuil choisi dans Réglages, Claude range l'essentiel
+// dans « Essentiel.md » (Documents de la conversation), puis la conversation est compactée (/compact).
+const AUTO_SAVE = 'Le contexte de cette conversation devient long, elle va être compactée. Avant cela, crée ou mets à jour le fichier « Essentiel.md » dans ton dossier Documents de cette conversation, avec uniquement l’essentiel pour continuer sans rien perdre : objectif, consignes et préférences de l’utilisateur, décisions prises, fichiers importants (chemins), état actuel et ce qui reste à faire. Pas de détails inutiles ni d’historique. Réponds seulement « Essentiel enregistré ».';
+const AUTO_COMPACT = '/compact Garde l’essentiel : consignes de l’utilisateur, décisions, fichiers modifiés et ce qui reste à faire. Le détail est dans le fichier Essentiel.md du dossier Documents de cette conversation : relis-le si besoin.';
+function autoCompact(live) {
+  const lim = +(S.state.autoCompact ?? 250000);
+  const s = live.sessionId && byId(live.sessionId);
+  if (!lim || !s || live.auto === 'compact' || (s.ctx || 0) < lim) return;
+  if ([...S.live.values()].some(l => l.running && l.sessionId === live.sessionId)) return; // un autre message est déjà parti
+  const next = live.auto === 'save' ? 'compact' : 'save';
+  toast(next === 'save' ? `Contexte à ${fmtK(s.ctx)} : Claude range l’essentiel puis compacte` : 'Compactage de la conversation…');
+  send(next === 'save' ? AUTO_SAVE : AUTO_COMPACT, { sessionId: live.sessionId, cwd: live.cwd, fromQueue: true, auto: next });
+}
 async function stopRun({ thenSendQueue = false } = {}) {
   const live = S.live.get(S.current || 'draft');
   if (!live?.running) return;
@@ -885,6 +899,10 @@ async function renderLibrary() {
       </tbody></table>
     </div>
     <div class="card">
+      <div class="card-head"><h2>Compactage automatique</h2><select id="autoCompactSel">${[[0, 'Désactivé'], [150000, 'À 150k'], [200000, 'À 200k'], [250000, 'À 250k'], [300000, 'À 300k']].map(([v, l]) => `<option value="${v}"${+(S.state.autoCompact ?? 250000) === v ? ' selected' : ''}>${l}</option>`).join('')}</select></div>
+      <p class="note">Quand une conversation dépasse ce contexte, Claude range l’essentiel dans un fichier « Essentiel.md » de ses Documents, puis la conversation est compactée. Les messages suivants coûtent beaucoup moins, sans rien perdre d’important.</p>
+    </div>
+    <div class="card">
       <div class="card-head"><h2>Bons réflexes</h2></div>
       <ul class="tips">
         <li><b>Nouveau sujet</b> : nouvelle session plutôt que continuer une longue conversation.</li>
@@ -918,6 +936,7 @@ async function renderLibrary() {
     </div>
   </div>`;
   $$('#profileSeg button', el).forEach(b => b.onclick = () => setProfile(b.dataset.profile));
+  $('#autoCompactSel', el).onchange = e => { S.state.autoCompact = +e.target.value; api('/api/state', { autoCompact: S.state.autoCompact }); toast(+e.target.value ? 'Compactage automatique ' + e.target.selectedOptions[0].text.toLowerCase() : 'Compactage automatique désactivé'); };
   $$('.route-sel', el).forEach(sel => sel.onchange = () => {
     const task = sel.dataset.route, [m0, e0] = ROUTES[p][task];
     const cur = route(p, task); cur[+sel.dataset.part] = sel.value;
