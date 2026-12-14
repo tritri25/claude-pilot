@@ -282,7 +282,9 @@ function renderSide() {
 function quotaPill() {
   const q = S.quota; if (!q) return '';
   const cls = v => v >= 80 ? 'bad' : v >= 50 ? 'warn' : '';
-  return `<div class="pill" title="Relevé par l'app Claude ${ago(q.t)}">Limite 5 h <b class="${cls(q.fiveHour)}">${q.fiveHour} %</b><span class="sep"></span>Semaine <b class="${cls(q.week)}">${q.week} %</b></div>`;
+  const at = t => t ? new Date(t).toLocaleString('fr-FR', { weekday: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+  const tip = `Relevé ${ago(q.t)}` + (q.fiveReset ? ` · 5 h remise à zéro ${at(q.fiveReset)} · semaine ${at(q.weekReset)}` : '');
+  return `<div class="pill" title="${esc(tip)}">Limite 5 h <b class="${cls(q.fiveHour)}">${q.fiveHour} %</b><span class="sep"></span>Semaine <b class="${cls(q.week)}">${q.week} %</b></div>`;
 }
 function renderQuota() { $$('[data-quota]').forEach(el => { el.innerHTML = quotaPill(); }); }
 

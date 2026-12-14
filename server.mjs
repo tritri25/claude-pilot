@@ -396,9 +396,23 @@ function toolSummary(name, input = {}) {
 }
 
 // ---------- quota mesuré par l'app desktop ----------
+// + relevés en direct envoyés par Claude Code à chaque réponse (rate_limit_event)
+const QUOTA_LIVE = path.join(DATA, 'quota-live.json');
+let quotaLive = readJSON(QUOTA_LIVE, []);
+function recordQuota(info) {
+  const w = info?.unifiedWindows, fh = w?.five_hour?.utilization, sd = w?.seven_day?.utilization;
+  if (typeof fh !== 'number' || typeof sd !== 'number') return;
+  const q = { t: Date.now(), fiveHour: Math.round(fh * 100), week: Math.round(sd * 100), fiveReset: w.five_hour.resetsAt * 1000, weekReset: w.seven_day.resetsAt * 1000 };
+  const last = quotaLive[quotaLive.length - 1];
+  if (last && last.fiveHour === q.fiveHour && last.week === q.week && q.t - last.t < 10 * 60e3) quotaLive[quotaLive.length - 1] = { ...q, t: last.t, seen: q.t };
+  else quotaLive.push(q);
+  quotaLive = quotaLive.slice(-2000);
+  try { fs.writeFileSync(QUOTA_LIVE, JSON.stringify(quotaLive)); } catch {}
+}
 function readQuota() {
   const h = readJSON(path.join(APP, 'plan-usage-history.json'), { samples: [] });
-  const samples = (h.samples || []).filter(s => s.u).map(s => ({ t: s.t, fiveHour: s.u.fh, week: s.u.sd }));
+  const samples = (h.samples || []).filter(s => s.u).map(s => ({ t: s.t, fiveHour: s.u.fh, week: s.u.sd }))
+    .concat(quotaLive.map(q => ({ ...q, t: q.seen || q.t })));
   samples.sort((a, b) => a.t - b.t);
   return { samples, latest: samples[samples.length - 1] || null };
 }
@@ -588,6 +602,8 @@ function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name,
         if (b.type === 'tool_use') emit({ k: 'tool', ...toolItem(b) });
         else if (b.type === 'text') emit({ k: 'text', text: b.text });
       }
+    } else if (o.type === 'rate_limit_event') {
+      recordQuota(o.rate_limit_info);
     } else if (o.type === 'system' && o.subtype === 'api_retry') {
       emit({ k: 'status', text: `Nouvelle tentative (${o.attempt}/${o.max_retries})…` });
     } else if (o.type === 'system' && o.subtype === 'compact_boundary') {
