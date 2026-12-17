@@ -929,12 +929,6 @@ async function renderLibrary() {
       </form>
     </div>
     <div class="card">
-      <div class="card-head"><h2>Connecteurs</h2></div>
-      <p class="note">Ajoute tes clés API : Claude pourra générer des images (OpenAI) et regarder des vidéos (Gemini). Elles restent sur ce Mac et ne sont jamais affichées.</p>
-      <div id="keysBox" class="note">Chargement…</div>
-      <p class="note" style="margin:10px 0 0">Gmail, Agenda, Drive… se connectent dans claude.ai → Réglages → Connecteurs : Claude les retrouve ici automatiquement.</p>
-    </div>
-    <div class="card">
       <div class="card-head"><h2>Compactage automatique</h2><select id="autoCompactSel">${[[0, 'Désactivé'], [150000, 'À 150k'], [200000, 'À 200k'], [250000, 'À 250k'], [300000, 'À 300k']].map(([v, l]) => `<option value="${v}"${+(S.state.autoCompact ?? 250000) === v ? ' selected' : ''}>${l}</option>`).join('')}</select></div>
       <p class="note">Quand une conversation dépasse ce contexte, Claude range l’essentiel dans un fichier « Essentiel.md » de ses Documents, puis la conversation est compactée. Les messages suivants coûtent beaucoup moins, sans rien perdre d’important.</p>
     </div>
@@ -972,19 +966,6 @@ async function renderLibrary() {
     </div>
   </div>`;
   $$('#profileSeg button', el).forEach(b => b.onclick = () => setProfile(b.dataset.profile));
-  const KEYS = [['openai', 'OpenAI (ChatGPT)', 'images', 'https://platform.openai.com/api-keys'], ['gemini', 'Google Gemini', 'vidéos, images', 'https://aistudio.google.com/apikey']];
-  const renderKeys = info => {
-    const box = $('#keysBox', el); if (!box) return;
-    box.className = 'keys';
-    box.innerHTML = KEYS.map(([k, label, use, url]) => `<div class="key-row"><div><b>${label}</b> <span class="hint">${use}</span>${info[k] ? ` <span class="chip accent">connecté ${esc(info[k])}</span>` : ` <a class="link-btn" href="${url}" target="_blank" rel="noopener" style="padding:0">Obtenir une clé</a>`}</div>
-      <form data-key="${k}"><input type="password" autocomplete="off" placeholder="${info[k] ? 'Remplacer la clé' : 'Colle ta clé ici'}"><button class="btn btn-sm" type="submit">Enregistrer</button>${info[k] ? `<button class="link-btn" type="button" data-delkey="${k}">Retirer</button>` : ''}</form></div>`).join('');
-    $$('form[data-key]', box).forEach(f => f.onsubmit = async ev => {
-      ev.preventDefault(); const v = f.querySelector('input').value.trim(); if (!v) return;
-      try { renderKeys(await api('/api/keys', { [f.dataset.key]: v })); toast('Clé enregistrée'); } catch (e) { toast(e.message); }
-    });
-    $$('[data-delkey]', box).forEach(b => b.onclick = async () => { try { renderKeys(await api('/api/keys', { [b.dataset.delkey]: '' })); toast('Clé retirée'); } catch (e) { toast(e.message); } });
-  };
-  api('/api/keys').then(renderKeys, () => { const b = $('#keysBox', el); if (b) b.textContent = 'Redémarre Claude Pilot pour activer les connecteurs.'; });
   $('#autoCompactSel', el).onchange = e => { S.state.autoCompact = +e.target.value; api('/api/state', { autoCompact: S.state.autoCompact }); toast(+e.target.value ? 'Compactage automatique ' + e.target.selectedOptions[0].text.toLowerCase() : 'Compactage automatique désactivé'); };
   const saveTasks = (list, msg) => { S.state.userTasks = list; api('/api/state', { userTasks: list }).then(() => toast(msg), e => toast(e.message)); renderLibrary(); };
   $('#addTask', el).onsubmit = ev => {

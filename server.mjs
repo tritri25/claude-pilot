@@ -544,19 +544,6 @@ const DOC_TYPES = { '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'ima
   '.txt': 'text/plain; charset=utf-8', '.md': 'text/plain; charset=utf-8', '.csv': 'text/plain; charset=utf-8', '.json': 'text/plain; charset=utf-8',
   '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav' };
 
-// ---------- connecteurs : clés API (OpenAI, Gemini) données à Claude ----------
-// Gardées uniquement sur ce Mac (fichier lisible par toi seul), jamais renvoyées au navigateur.
-const KEYS_FILE = path.join(DATA, 'keys.json');
-const KEY_ENV = { openai: 'OPENAI_API_KEY', gemini: 'GEMINI_API_KEY' };
-let apiKeys = readJSON(KEYS_FILE, {});
-function saveKeys() { fs.writeFileSync(KEYS_FILE, JSON.stringify(apiKeys), { mode: 0o600 }); try { fs.chmodSync(KEYS_FILE, 0o600); } catch {} }
-const keysInfo = () => Object.fromEntries(Object.keys(KEY_ENV).map(k => [k, apiKeys[k] ? '…' + apiKeys[k].slice(-4) : '']));
-const KEYS_PROMPT = () => {
-  const l = [];
-  if (apiKeys.openai) l.push("- OpenAI : la variable d'environnement OPENAI_API_KEY est définie. Pour générer ou modifier une image, utilise la compétence generate-image si elle existe, sinon l'API OpenAI Images (https://api.openai.com/v1/images/generations) avec curl ou python.");
-  if (apiKeys.gemini) l.push("- Gemini : la variable d'environnement GEMINI_API_KEY est définie. Pour regarder ou analyser une vidéo (fichier local ou lien YouTube), un audio, ou générer une image, utilise l'API Gemini (https://generativelanguage.googleapis.com, Files API pour les gros fichiers) avec curl ou python.");
-  return l.length ? `Connecteurs ajoutés par l'utilisateur dans Claude Pilot :\n${l.join('\n')}\nN'affiche jamais ces clés et ne les écris dans aucun fichier.` : '';
-};
 const DOCS_PROMPT = d => `Cette conversation est pilotée depuis Claude Pilot et possède un dossier « Documents » : ${d}
 Quand tu produis un document important que l'utilisateur voudra retrouver plus tard (brief, rapport, script, plan, résumé, export, livrable…), enregistre-le directement dans ce dossier avec un nom de fichier clair (ou copies-y la version finale s'il doit aussi exister ailleurs), puis mentionne-le dans ta réponse. N'y mets pas de fichiers temporaires ou intermédiaires. Les fichiers que l'utilisateur y a déposés sont lisibles quand il te les signale.`;
 
@@ -583,16 +570,12 @@ function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name,
   if (key) {
     const d = docsDir(key);
     fs.mkdirSync(d, { recursive: true });
-    args.push('--add-dir', d);
+    args.push('--add-dir', d, '--append-system-prompt', DOCS_PROMPT(d));
   }
-  const extraPrompt = [key ? DOCS_PROMPT(docsDir(key)) : '', KEYS_PROMPT()].filter(Boolean).join('\n\n');
-  if (extraPrompt) args.push('--append-system-prompt', extraPrompt);
-  const env = cleanEnv();
-  for (const [k, v] of Object.entries(KEY_ENV)) if (apiKeys[k]) env[v] = apiKeys[k];
   const runId = crypto.randomUUID();
   const [cmd, cmdArgs] = claudeCommand(args);
   // Groupe de processus à part (Mac/Linux) : un arrêt coupe aussi tout ce que Claude a lancé (commandes, Chrome…)
-  const proc = spawn(cmd, cmdArgs, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: !IS_WIN });
+  const proc = spawn(cmd, cmdArgs, { cwd, env: cleanEnv(), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: !IS_WIN });
   const run = { proc, events: [], clients: new Set(), sessionId: sessionId || null, ended: false, cwd };
   runs.set(runId, run);
   const emit = ev => {
@@ -752,16 +735,6 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/quota') return send(res, 200, readQuota());
     if (p === '/api/claudemd') return send(res, 200, { files: claudeMdAudit(url.searchParams.get('cwd') || '') });
     if (p === '/api/state' && req.method === 'GET') return send(res, 200, state);
-    if (p === '/api/keys' && req.method === 'GET') return send(res, 200, keysInfo());
-    if (p === '/api/keys' && req.method === 'POST') {
-      const b = await body(req);
-      for (const k of Object.keys(KEY_ENV)) if (typeof b[k] === 'string') {
-        const v = b[k].trim();
-        if (v && !/^[\x21-\x7e]{10,300}$/.test(v)) return send(res, 400, { error: 'Clé invalide' });
-        if (v) apiKeys[k] = v; else delete apiKeys[k];
-      }
-      saveKeys(); return send(res, 200, keysInfo());
-    }
     if (p === '/api/state' && req.method === 'POST') {
       const b = await body(req);
       for (const k of Object.keys(defaultState)) if (k in b) state[k] = b[k];

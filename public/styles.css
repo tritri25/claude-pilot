@@ -250,10 +250,6 @@ table.data td.title { max-width: 340px; overflow: hidden; text-overflow: ellipsi
 .router td { font-size: 13.5px; }
 .route-sel { border: 1px solid var(--line-2); border-radius: 99px; padding: 5px 10px; font-size: 13px; background: var(--card); cursor: pointer; }
 .route-sel:hover, .route-sel:focus { border-color: var(--accent); outline: 0; }
-.keys { display: grid; gap: 12px; }
-.key-row { display: grid; gap: 6px; }
-.key-row form { display: flex; gap: 8px; align-items: center; }
-.key-row input { flex: 1; }
 .add-task { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
 .add-task input { flex: 1 1 200px; }
 .router .hint { font-size: 12.5px; color: var(--faint); }
