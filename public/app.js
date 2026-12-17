@@ -325,7 +325,7 @@ function glide(box, target, key) {
 
 // ================== Navigation ==================
 // La dictée s'arrête quand tu changes de conversation ou de page
-function stopDictation() { if (dict) { dict.userStop = true; try { dict.rec.abort(); } catch {} } }
+function stopDictation() { if (dict) { dict.userStop = true; dict.rec.onresult = null; try { dict.rec.abort(); } catch {} } }
 function show(view) {
   if (view !== 'session' && view !== S.view) stopDictation();
   S.view = view;
@@ -463,7 +463,7 @@ function bindFolderSelect(root) {
 }
 // Dictée vocale : ta voix devient du texte dans la zone de saisie (reconnaissance vocale du navigateur).
 // - elle reste allumée jusqu'à ce que tu recliques sur le micro (Chrome la coupe après un silence : on la relance) ;
-// - après un envoi, elle n'écrit plus que les nouveaux mots (le message envoyé ne revient pas) ;
+// - elle s'arrête toute seule à l'envoi d'un message (et au changement de conversation) ;
 // - si le texte change sans elle (envoi, message en attente remis, frappe), elle repart de ce texte sans le doubler.
 let dict = null;
 function toggleDictation() {
@@ -471,12 +471,6 @@ function toggleDictation() {
   if (dict) { dict.userStop = true; try { dict.rec.abort(); } catch {} return; }
   dict = { userStop: false, quick: 0 };
   startRec(dict);
-}
-// À l'envoi : on jette l'écoute en cours (le navigateur y garde tout le texte déjà dicté) et on en ouvre une neuve
-function restartDictation() {
-  if (!dict) return;
-  dict.rec.onresult = null; dict.quick = 0; dict.started = 0; // onend relance l'écoute
-  try { dict.rec.abort(); } catch {}
 }
 function startRec(d) {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -526,7 +520,7 @@ async function send(forcedPrompt, opt = {}) {
   if (prev?.running && !opt.fromQueue) {
     prev.queue = prev.queue || [];
     prev.queue.push({ text, model: S.composer.model, effort: S.composer.effort, attach: S.attach.splice(0) });
-    if (ta) { ta.value = ''; autoGrow(ta); restartDictation(); }
+    if (ta) { ta.value = ''; autoGrow(ta); stopDictation(); }
     renderAttach(); renderQueue();
     toast('Message en attente : il partira dès que Claude aura fini');
     return;
@@ -540,7 +534,7 @@ async function send(forcedPrompt, opt = {}) {
   if (att.length) prompt += '\n\nDocuments joints (lis-les si c’est utile pour la tâche) :\n' + att.map(a => '- ' + a.path).join('\n');
   const docsKey = sess?.docsKey || (viewing ? currentDocsKey() : undefined);
   renderAttach();
-  if (ta && forcedPrompt == null) { ta.value = ''; autoGrow(ta); restartDictation(); }
+  if (ta && forcedPrompt == null) { ta.value = ''; autoGrow(ta); stopDictation(); }
   if (!sid) { S.state.lastCwd = cwd; api('/api/state', { lastCwd: cwd }); }
   // on garde à l'écran ce qui a déjà été échangé pendant cette visite
   const userItem = { role: 'user', text, attach: att.map(a => a.path) };
