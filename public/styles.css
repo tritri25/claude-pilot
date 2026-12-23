@@ -436,7 +436,7 @@ a.group-t:hover { color: var(--accent-dark); }
   background: linear-gradient(120deg, #F3EFFF, #FBFAFF) padding-box, conic-gradient(from var(--turn), #DDD6FE 0 55%, #7C3AED 78%, #FB923C 94%, #DDD6FE) border-box; animation: turn 3s linear infinite; }
 @keyframes turn { to { --turn: 360deg; } }
 .pop .ic, .pop .conv-title { animation: pop .45s cubic-bezier(.34, 1.6, .5, 1); }
-@keyframes pop { 40% { transform: scale(1.12); } }
+@keyframes pop { 40% { transform: scale(1.03); } }
 @media (prefers-reduced-motion: reduce) { .glide { transition: none; } .side-scroll > .glide.run { animation: none; } .pop .ic, .pop .conv-title { animation: none; } }
 
 /* ---------- Aperçu des images ---------- */
