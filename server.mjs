@@ -29,6 +29,7 @@ const USER_DATA = IS_WIN ? path.join(process.env.APPDATA || path.join(HOME, 'App
 const DATA = process.env.PILOT_DATA || (fs.existsSync(path.join(ROOT, 'data')) ? path.join(ROOT, 'data') : USER_DATA);
 const OPEN_BROWSER = process.argv.includes('--open');
 const PORT = Number(process.env.PORT || 4747);
+const VERSION = readJSON(path.join(ROOT, 'package.json'), {}).version || '';
 const TOKEN = crypto.randomBytes(18).toString('hex');
 let USER_FIRST = '';
 if (IS_MAC) try { USER_FIRST = (await new Promise(r => execFile('id', ['-F'], (e, out) => r(e ? '' : out)))).trim().split(/\s+/)[0]; } catch {}
@@ -42,7 +43,23 @@ const CACHE_FILE = path.join(DATA, 'cache.json');
 // ---------- état (épingles, profil, préférences) ----------
 const defaultState = { pins: [], profile: 'equilibre', lastCwd: '', permissionMode: 'auto', showArchived: false, titles: {}, unpins: [], docDirs: {}, customRoutes: {}, autoCompact: 250000, userTasks: [] };
 let state = { ...defaultState, ...readJSON(STATE_FILE, {}) };
-function saveState() { fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2)); }
+function saveState() { writeSafe(STATE_FILE, JSON.stringify(state, null, 2)); }
+// Écrit à côté puis remplace : le fichier n'est jamais à moitié écrit. Sous Windows un antivirus peut
+// verrouiller le fichier un instant : on écrit alors directement, et un échec n'arrête jamais le serveur.
+function writeSafe(file, text) {
+  const tmp = file + '.tmp';
+  try { fs.writeFileSync(tmp, text); fs.renameSync(tmp, file); }
+  catch { try { fs.writeFileSync(file, text); } catch (e) { log('écriture impossible', file, e.message); } }
+}
+// Journal (pilot.log dans le dossier de données) : pour comprendre une coupure après coup. Jamais le contenu des messages.
+function log(...a) {
+  const f = path.join(DATA, 'pilot.log');
+  try { if (fs.statSync(f).size > 1e6) fs.renameSync(f, f + '.old'); } catch {}
+  try { fs.appendFileSync(f, new Date().toISOString() + ' ' + a.join(' ') + '\n'); } catch {}
+}
+// Une erreur isolée (fichier verrouillé, programme fermé trop tôt…) ne doit pas couper les conversations en cours
+process.on('uncaughtException', e => log('erreur', e?.stack || e));
+process.on('unhandledRejection', e => log('erreur', e?.stack || e));
 
 function readJSON(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
@@ -90,8 +107,13 @@ function claudeCommand(args) {
   // L'app Claude met Claude Code à jour et efface l'ancienne version : on recherche le bon programme à chaque lancement
   CLAUDE_BIN = findClaudeBin();
   if (IS_WIN && /\.(cmd|bat)$/i.test(CLAUDE_BIN)) {
-    const cli = path.join(path.dirname(CLAUDE_BIN), 'node_modules', '@anthropic-ai', 'claude-code', 'cli.js');
-    if (fs.existsSync(cli)) return [process.execPath, [cli, ...args]];
+    // le .cmd indique le vrai programme : « %dp0%\\node_modules\\…\\cli.js » ou « …\\claude.exe » selon les versions
+    let shim = ''; try { shim = fs.readFileSync(CLAUDE_BIN, 'utf8'); } catch {}
+    for (const m of shim.matchAll(/%(?:~dp0|dp0%)\\?([^"%\r\n]+\.(?:exe|[cm]?js))/gi)) {
+      const target = path.join(path.dirname(CLAUDE_BIN), m[1]);
+      if (/(^|[\\/])node\.exe$/i.test(target) || !fs.existsSync(target)) continue;
+      return /\.exe$/i.test(target) ? [target, args] : [process.execPath, [target, ...args]];
+    }
   }
   return [CLAUDE_BIN, args];
 }
@@ -100,7 +122,10 @@ let CLAUDE_BIN = findClaudeBin();
 // Environnement propre : on retire ce qui viendrait d'une session Claude parente.
 function cleanEnv() {
   const env = { ...process.env };
+  const nested = 'CLAUDECODE' in env;
   for (const k of Object.keys(env)) {
+    // réglages de l'utilisateur, pas d'une session parente : Git Bash (obligatoire sous Windows) et connexion longue durée
+    if (k === 'CLAUDE_CODE_GIT_BASH_PATH' || (k === 'CLAUDE_CODE_OAUTH_TOKEN' && !nested)) continue;
     if (k.startsWith('CLAUDE_CODE_') || k.startsWith('CLAUDE_AGENT_') || k === 'CLAUDECODE' || k === 'ANTHROPIC_BASE_URL' || k === 'CLAUDE_PID' || k === 'CLAUDE_EFFORT' || k === 'AI_AGENT') delete env[k];
   }
   const extra = IS_WIN ? [path.join(HOME, '.local', 'bin')] : ['/usr/local/bin', '/opt/homebrew/bin', path.join(HOME, '.local/bin')];
@@ -292,6 +317,7 @@ function isScratch(cwd) {
   return c.includes('/scratch-workspaces/') || /^\/(private\/)?(tmp|var\/folders)\//.test(c) || c.toLowerCase().startsWith(TMP + '/');
 }
 
+const rootOk = cwd => !!cwd && path.resolve(cwd) !== HOME && path.resolve(cwd) !== path.parse(cwd).root && path.resolve(cwd).length > 3;
 function buildSessions() {
   docCounts = countDocs();
   const files = listTranscriptFiles();
@@ -305,7 +331,7 @@ function buildSessions() {
     if (c && c.prompts === 0 && !d) continue;
     seen.add(f.id);
     const s = merge(f.id, f, c, d);
-    if (s.cwd && path.resolve(s.cwd) !== HOME && path.resolve(s.cwd) !== path.parse(s.cwd).root && path.resolve(s.cwd).length > 3) roots.add(s.cwd);
+    if (rootOk(s.cwd)) roots.add(s.cwd);
     out.push(s);
   }
   viewRoots = roots;
@@ -342,7 +368,7 @@ function merge(id, f, c, d) {
 }
 
 // ---------- messages d'une session (lecture en flux, on garde la fin) ----------
-async function readMessages(id, limit = 400) {
+async function readMessages(id, limit = 400, before = 0) {
   const f = listTranscriptFiles().find(x => x.id === id);
   if (!f) return [];
   const items = [];
@@ -353,6 +379,7 @@ async function readMessages(id, limit = 400) {
     const t = lineType(line);
     if (t !== 'user' && t !== 'assistant' && t !== 'system') continue;
     if (line.includes('"isSidechain":true')) continue;
+    if (before && Date.parse(/"timestamp":"([^"]+)"/.exec(line)?.[1] || '') >= before) break; // le travail en cours est affiché en direct
     if (t === 'system') {
       if (line.includes('"compact_boundary"')) push({ role: 'marker', text: 'Contexte compacté (/compact)' });
       continue;
@@ -407,7 +434,7 @@ function recordQuota(info) {
   if (last && last.fiveHour === q.fiveHour && last.week === q.week && q.t - last.t < 10 * 60e3) quotaLive[quotaLive.length - 1] = { ...q, t: last.t, seen: q.t };
   else quotaLive.push(q);
   quotaLive = quotaLive.slice(-2000);
-  try { fs.writeFileSync(QUOTA_LIVE, JSON.stringify(quotaLive)); } catch {}
+  writeSafe(QUOTA_LIVE, JSON.stringify(quotaLive));
 }
 function readQuota() {
   const h = readJSON(path.join(APP, 'plan-usage-history.json'), { samples: [] });
@@ -504,16 +531,72 @@ function listPlans() {
 const TEXT_EXT = /^\.(md|markdown|txt|csv|tsv|log|py|ts|tsx|jsx|sh|zsh|yml|yaml|toml|xml|sql|rb|go|rs|java|kt|swift|c|cpp|h|php|ini|env\.example|srt|vtt)$/i;
 function viewableRoots() {
   const out = [];
-  for (const r of [DOCS, PLANS, ...viewRoots]) { try { out.push(fs.realpathSync(r)); } catch {} }
+  for (const r of [DOCS, PLANS, ...viewRoots, ...[...runs.values()].map(r => r.cwd).filter(rootOk)]) { try { out.push(fs.realpathSync(r)); } catch {} }
   return out;
 }
 function canView(file) {
   let real; try { real = fs.realpathSync(path.resolve(file)); } catch { return null; }
-  if (viewableRoots().some(r => real === r || real.startsWith(r + path.sep))) return real;
+  const low = x => IS_WIN ? x.toLowerCase() : x; // Windows : « c:\\ » et « C:\\ » sont le même disque
+  if (viewableRoots().some(r => low(real) === low(r) || low(real).startsWith(low(r) + path.sep))) return real;
   // CLAUDE.md global et fichiers mémoire de Claude Code (lecture seule)
   try { if (real === fs.realpathSync(path.join(HOME, '.claude', 'CLAUDE.md'))) return real; } catch {}
   try { const pr = fs.realpathSync(PROJECTS); if (real.startsWith(pr + path.sep) && real.includes(path.sep + 'memory' + path.sep) && real.endsWith('.md')) return real; } catch {}
   return null;
+}
+// ---------- retrouver un fichier cité par Claude ----------
+// Un fichier hors des dossiers de la conversation (Bureau, Téléchargements, dossier temporaire…) est copié
+// dans ses Documents : il s'affiche, et il reste là même si l'original disparaît.
+const DELIVERABLE = /\.(png|jpe?g|gif|webp|avif|svg|pdf|mp4|webm|mov|m4v|mp3|m4a|wav|ogg|docx?|xlsx?|pptx?|csv|txt|md|html?|zip)$/i;
+const isFile = f => { try { return fs.statSync(f).isFile(); } catch { return false; } };
+// Jamais de copie depuis un dossier caché ou système (clés, mots de passe, données d'autres apps)
+function copyable(real) {
+  if (!DELIVERABLE.test(real) && !TEXT_EXT.test(path.extname(real)) && !/\.(json|js|mjs|css)$/i.test(real)) return false;
+  const tmps = [os.tmpdir(), ...(IS_WIN ? [] : ['/tmp'])].map(d => { try { return fs.realpathSync(d); } catch { return d; } });
+  const tmp = tmps.find(d => real.startsWith(d + path.sep));
+  const parts = (tmp ? real.slice(tmp.length) : real).split(path.sep);
+  return !parts.some(x => x.startsWith('.')) && (!!tmp || !parts.some(x => x === 'Library' || x === 'AppData'));
+}
+function copyToDocs(src, key, max) {
+  const real = fs.realpathSync(src), st = fs.statSync(real);
+  if (!copyable(real) || st.size > max) return null;
+  const dir = docsDir(key); fs.mkdirSync(dir, { recursive: true });
+  const n = safeName(path.basename(real));
+  try { const o = fs.statSync(path.join(dir, n)); if (o.size === st.size && Math.abs(o.mtimeMs - st.mtimeMs) < 2000) return path.join(dir, n); } catch {}
+  const dest = path.join(dir, uniqueName(dir, n));
+  fs.copyFileSync(real, dest, fs.constants.COPYFILE_FICLONE);
+  try { fs.utimesSync(dest, st.atime, st.mtime); } catch {}
+  return dest;
+}
+function pathVariants(p, cwd, key) {
+  p = String(p || '').trim().replace(/^file:\/\/(?=\/)/, '').slice(0, 1000);
+  const out = [];
+  let dec = p; try { dec = decodeURIComponent(p); } catch {}
+  for (let x of new Set([p, dec])) {
+    if (/^~[\\/]/.test(x)) x = path.join(HOME, x.slice(2));
+    if (IS_WIN) x = x.replace(/^\/([a-z]:)/i, '$1').replace(/^\/([a-z])\//i, '$1:/').replace(/^\/tmp\//, os.tmpdir().replace(/\$/g, '$$$$') + '/'); // chemins écrits par Git Bash
+    if (path.isAbsolute(x)) out.push(path.resolve(x));
+    else { if (key) out.push(path.resolve(docsDir(key), x)); if (cwd) out.push(path.resolve(cwd, x)); }
+  }
+  return out;
+}
+// copy : 0 = ne rien copier, sinon taille maximale
+function locateFile(p, { key, cwd, copy = 0 }) {
+  if (!DOC_KEY.test(String(key || ''))) key = '';
+  const tries = pathVariants(p, cwd, key);
+  for (const f of tries) { const real = isFile(f) && canView(f); if (real) return { path: real }; }
+  // déjà rangé dans les Documents sous le même nom ?
+  const same = x => path.basename(x).normalize('NFC').toLowerCase(), names = new Set(tries.map(same));
+  const doc = key && listDocs(key).find(d => names.has(same(d.path)));
+  if (copy && key) for (const f of tries) if (isFile(f)) { try { const dest = copyToDocs(f, key, copy); if (dest) return { path: dest, copied: true }; } catch (e) { log('copie impossible', e.message); } }
+  return doc ? { path: doc.path } : { missing: true, outside: tries.some(isFile) };
+}
+// Fichiers cités dans une réponse : liens, `code` et chemins complets
+function citedFiles(text) {
+  const out = new Set();
+  const src = String(text || '').replace(/```[\s\S]*?```/g, '');
+  for (const re of [/\]\(<?((?:[^()\n<>]|\([^()\n]*\))+)>?\)/g, /`([^`\n]+)`/g, /(?:^|[\s(«"])((?:~[\\/]|\/|[A-Za-z]:[\\/])[^\s`"<>|*?]+)/g])
+    for (const m of src.matchAll(re)) { const p = m[1].trim().replace(/[.,;:)]+$/, ''); if (DELIVERABLE.test(p) && !/^https?:/i.test(p)) out.add(p); }
+  return [...out].slice(0, 30);
 }
 function serveView(req, res, p) {
   const parts = p.split('/'); // ['', 'view', jeton, ...chemin]
@@ -545,7 +628,7 @@ const DOC_TYPES = { '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'ima
   '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav' };
 
 const DOCS_PROMPT = d => `Cette conversation est pilotée depuis Claude Pilot et possède un dossier « Documents » : ${d}
-Quand tu produis un document important que l'utilisateur voudra retrouver plus tard (brief, rapport, script, plan, résumé, export, livrable…), enregistre-le directement dans ce dossier avec un nom de fichier clair (ou copies-y la version finale s'il doit aussi exister ailleurs), puis mentionne-le dans ta réponse. N'y mets pas de fichiers temporaires ou intermédiaires. Les fichiers que l'utilisateur y a déposés sont lisibles quand il te les signale.`;
+Quand tu produis un document important que l'utilisateur voudra retrouver plus tard (brief, rapport, script, plan, résumé, export, livrable…), enregistre-le directement dans ce dossier avec un nom de fichier clair (ou copies-y la version finale s'il doit aussi exister ailleurs), puis mentionne-le dans ta réponse. Pilot affiche les images et les vidéos directement dans la conversation : pour montrer une capture, une image ou un fichier, enregistre-le dans ce dossier puis cite-le dans ta réponse avec son chemin complet, sous la forme [nom](<chemin complet>). N'y mets pas de fichiers temporaires ou intermédiaires. Les fichiers que l'utilisateur y a déposés sont lisibles quand il te les signale.`;
 
 // ---------- lancer Claude Code ----------
 const runs = new Map(); // runId -> { proc, events[], clients:Set, sessionId, ended }
@@ -576,16 +659,18 @@ function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name,
   const [cmd, cmdArgs] = claudeCommand(args);
   // Groupe de processus à part (Mac/Linux) : un arrêt coupe aussi tout ce que Claude a lancé (commandes, Chrome…)
   const proc = spawn(cmd, cmdArgs, { cwd, env: cleanEnv(), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: !IS_WIN });
-  const run = { proc, events: [], clients: new Set(), sessionId: sessionId || null, ended: false, cwd };
+  const run = { proc, events: [], clients: new Set(), sessionId: sessionId || null, ended: false, cwd, startedAt: Date.now(), prompt };
   runs.set(runId, run);
   const emit = ev => {
     run.events.push(ev);
-    const data = `data: ${JSON.stringify(ev)}\n\n`;
+    const data = `id: ${run.events.length}\ndata: ${JSON.stringify(ev)}\n\n`; // le numéro permet de reprendre après une coupure, sans doublon
     for (const res of run.clients) res.write(data);
   };
+  proc.stdin.on('error', e => log('envoi du message à Claude interrompu', e.message)); // Claude fermé trop tôt : sans ceci, tout le serveur s'arrêtait
   proc.stdin.end(prompt);
+  let gotResult = false, lastRaw = '';
   readline.createInterface({ input: proc.stdout }).on('line', line => {
-    let o; try { o = JSON.parse(line); } catch { return; }
+    let o; try { o = JSON.parse(line); } catch { if (line.trim()) lastRaw = line.trim().slice(0, 600); return; }
     if (o.session_id && !run.sessionId) {
       run.sessionId = o.session_id;
       if (key && key.startsWith('draft-') && UUID.test(o.session_id)) { state.docDirs = { ...(state.docDirs || {}), [o.session_id]: key }; saveState(); }
@@ -600,7 +685,10 @@ function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name,
       if (o.message?.model === '<synthetic>') return; // message d'erreur interne, déjà dans le résultat
       for (const b of o.message?.content || []) {
         if (b.type === 'tool_use') emit({ k: 'tool', ...toolItem(b) });
-        else if (b.type === 'text') emit({ k: 'text', text: b.text });
+        else if (b.type === 'text') {
+          if (key) for (const f of citedFiles(b.text)) { try { locateFile(f, { key, cwd, copy: 60e6 }); } catch (e) { log('copie impossible', e.message); } }
+          emit({ k: 'text', text: b.text });
+        }
       }
     } else if (o.type === 'rate_limit_event') {
       recordQuota(o.rate_limit_info);
@@ -609,17 +697,22 @@ function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name,
     } else if (o.type === 'system' && o.subtype === 'compact_boundary') {
       emit({ k: 'status', text: 'Contexte compacté' });
     } else if (o.type === 'result') {
+      gotResult = true;
       const interrupted = run.stopped || /^abort/.test(o.terminal_reason || '');
-      emit({ k: 'result', interrupted, isError: !!o.is_error && !interrupted, text: o.result, cost: o.total_cost_usd, durationMs: o.duration_ms, turns: o.num_turns, usage: o.usage, authError: o.api_error_status === 401 });
+      emit({ k: 'result', interrupted, isError: !!o.is_error && !interrupted, text: o.result, cost: o.total_cost_usd, durationMs: o.duration_ms, turns: o.num_turns, usage: o.usage, authError: !!o.is_error && (o.api_error_status === 401 || /\/login|OAuth token|authentication_error/i.test(o.result || '')) });
     }
   });
   let errBuf = '';
   proc.stderr.on('data', d => { errBuf += d.toString(); if (errBuf.length > 4000) errBuf = errBuf.slice(-4000); });
-  proc.on('error', err => { emit({ k: 'error', text: 'Impossible de lancer Claude Code : ' + err.message }); });
+  proc.on('error', err => { if (run.ended) return; gotResult = true; emit({ k: 'error', text: 'Impossible de lancer Claude Code : ' + err.message }); if (!proc.pid) run.finish(-1); });
   // Fin du travail : une seule fois, même si un sous-programme garde la sortie ouverte
   run.finish = code => {
     if (run.ended) return;
-    if (code && errBuf.trim() && !run.stopped) emit({ k: 'error', text: errBuf.trim().slice(-1500) });
+    if (!gotResult && !run.stopped) {
+      const why = errBuf.trim().slice(-1500) || lastRaw;
+      emit({ k: 'error', text: `Claude s'est arrêté avant d'avoir fini (code ${code ?? 'inconnu'}).\n${why || 'Il n’a donné aucune explication.'}\nRenvoie ton message pour reprendre : la conversation est gardée.`, authError: /\/login|OAuth token|authentication_error/i.test(why) });
+    }
+    if (code && !run.stopped) log('Claude terminé avec le code', code, errBuf.trim().slice(-500));
     run.ended = true; run.endedAt = Date.now(); clearTimeout(run.killTimer); emit({ k: 'end', code });
     for (const res of run.clients) res.end();
     run.clients.clear();
@@ -635,7 +728,8 @@ function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name,
 // Arrêter un travail de Claude pour de bon : demande polie, puis de plus en plus ferme.
 function killGroup(proc, sig) {
   if (!proc.pid) return;
-  if (IS_WIN) { if (sig === 'SIGINT') { try { proc.kill('SIGINT'); } catch {} } else spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => {}); return; }
+  // Windows : couper Claude seul laisserait ses sous-programmes ouverts, on arrête toujours l'ensemble
+  if (IS_WIN) { spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => {}); return; }
   try { process.kill(-proc.pid, sig); } catch { try { proc.kill(sig); } catch {} }
 }
 function stopRunProcess(run) {
@@ -659,18 +753,18 @@ async function pickFolder() {
     "$w = New-Object System.Windows.Forms.Form; $w.TopMost = $true; if ($f.ShowDialog($w) -eq 'OK') { [Console]::OutputEncoding = [Text.Encoding]::UTF8; $f.SelectedPath }"]);
   return run('zenity', ['--file-selection', '--directory', '--title=Choisis le dossier du projet']);
 }
-async function openTerminal(cwd, id) {
-  const resume = id ? ['--resume', id] : [];
+// args : uniquement des mots sûrs (« --resume » + identifiant vérifié, « auth login »)
+async function openTerminal(cwd, args = []) {
+  CLAUDE_BIN = findClaudeBin();
   if (IS_MAC) return osa([
     'on run argv',
-    'set cmd to "cd " & quoted form of item 1 of argv & " && claude"',
-    'if item 2 of argv is not "" then set cmd to cmd & " --resume " & item 2 of argv',
+    'set cmd to "cd " & quoted form of item 1 of argv & " && " & quoted form of item 3 of argv & " " & item 2 of argv',
     'tell application "Terminal"', 'activate', 'do script cmd', 'end tell',
     'end run',
-  ], [cwd, id || '']);
-  // Windows : une nouvelle fenêtre de commande ouverte dans le dossier (id déjà vérifié : un UUID)
-  if (IS_WIN) { spawn('cmd.exe', ['/k', ['claude', ...resume].join(' ')], { cwd, detached: true, stdio: 'ignore' }).unref(); return; }
-  spawn('x-terminal-emulator', ['-e', 'claude', ...resume], { cwd, detached: true, stdio: 'ignore' }).unref();
+  ], [cwd, args.join(' '), CLAUDE_BIN]);
+  // Windows : « start » ouvre une vraie nouvelle fenêtre (sans lui, la fenêtre se referme aussitôt)
+  if (IS_WIN) { spawn('cmd.exe', ['/d', '/c', `start "Claude" cmd /k ""${CLAUDE_BIN}" ${args.join(' ')}"`], { cwd, windowsHide: true, windowsVerbatimArguments: true, stdio: 'ignore' }).on('error', () => {}).unref(); return; }
+  spawn('x-terminal-emulator', ['-e', CLAUDE_BIN, ...args], { cwd, detached: true, stdio: 'ignore' }).unref();
 }
 function reveal(target) {
   const [cmd, args] = IS_MAC ? ['open', [target]] : IS_WIN ? ['explorer.exe', [target]] : ['xdg-open', [target]];
@@ -702,7 +796,7 @@ const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://localhost:${PORT}`);
     const p = url.pathname;
 
-    if (p === '/ping') return send(res, 200, { app: 'claude-pilot' });
+    if (p === '/ping') return send(res, 200, { app: 'claude-pilot', version: VERSION });
     if (p.startsWith('/view/')) return serveView(req, res, p);
     if (!p.startsWith('/api/')) {
       let file = p === '/' ? '/index.html' : p;
@@ -730,7 +824,7 @@ const server = http.createServer(async (req, res) => {
     }
     let m;
     if ((m = p.match(/^\/api\/session\/([0-9a-f-]{36})\/messages$/))) {
-      return send(res, 200, { messages: await readMessages(m[1]) });
+      return send(res, 200, { messages: await readMessages(m[1], 400, +url.searchParams.get('before') || 0) });
     }
     if (p === '/api/quota') return send(res, 200, readQuota());
     if (p === '/api/claudemd') return send(res, 200, { files: claudeMdAudit(url.searchParams.get('cwd') || '') });
@@ -764,9 +858,12 @@ const server = http.createServer(async (req, res) => {
       const run = runs.get(m[1]);
       if (!run) return send(res, 404, { error: 'run' });
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
-      for (const ev of run.events) res.write(`data: ${JSON.stringify(ev)}\n\n`);
+      const from = Math.max(0, +(req.headers['last-event-id'] || url.searchParams.get('from')) || 0);
+      for (let i = from; i < run.events.length; i++) res.write(`id: ${i + 1}\ndata: ${JSON.stringify(run.events[i])}\n\n`);
       if (run.ended) return res.end();
-      run.clients.add(res); req.on('close', () => run.clients.delete(res));
+      // un signe de vie régulier : une connexion silencieuse finit coupée (mise en veille, antivirus, pare-feu)
+      const beat = setInterval(() => res.write(': ok\n\n'), 15000);
+      run.clients.add(res); res.on('close', () => { clearInterval(beat); run.clients.delete(res); });
       return;
     }
     if ((m = p.match(/^\/api\/run\/([0-9a-f-]{36})\/stop$/)) && req.method === 'POST') {
@@ -774,7 +871,7 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { ok: true });
     }
     if (p === '/api/runs') {
-      return send(res, 200, { runs: [...runs.entries()].filter(([, r]) => !r.ended).map(([runId, r]) => ({ runId, sessionId: r.sessionId, cwd: r.cwd })) });
+      return send(res, 200, { runs: [...runs.entries()].filter(([, r]) => !r.ended).map(([runId, r]) => ({ runId, sessionId: r.sessionId, cwd: r.cwd, startedAt: r.startedAt, prompt: r.prompt })) });
     }
     if (p === '/api/pick-folder' && req.method === 'POST') {
       try { const out = await pickFolder(); return send(res, 200, { path: out || null }); } catch { return send(res, 200, { path: null }); }
@@ -783,8 +880,18 @@ const server = http.createServer(async (req, res) => {
       const { id, cwd } = await body(req);
       if (id && !UUID.test(id)) return send(res, 400, { error: 'id' });
       if (!cwd || !fs.existsSync(cwd)) return send(res, 400, { error: 'Dossier introuvable' });
-      try { await openTerminal(cwd, id); } catch (e) { return send(res, 500, { error: "Impossible d'ouvrir le terminal : " + e.message }); }
+      try { await openTerminal(cwd, id ? ['--resume', id] : []); } catch (e) { return send(res, 500, { error: "Impossible d'ouvrir le terminal : " + e.message }); }
       return send(res, 200, { ok: true });
+    }
+    // Compte déconnecté : ouvre une fenêtre qui relance la connexion de Claude Code
+    if (p === '/api/login' && req.method === 'POST') {
+      try { await openTerminal(HOME, ['auth', 'login']); } catch (e) { return send(res, 500, { error: "Impossible d'ouvrir le terminal : " + e.message }); }
+      return send(res, 200, { ok: true });
+    }
+    // Où sont ces fichiers ? open = l'utilisateur a cliqué « Voir » : on copie si besoin dans ses Documents
+    if (p === '/api/locate' && req.method === 'POST') {
+      const { paths, key, cwd, open } = await body(req);
+      return send(res, 200, { files: (Array.isArray(paths) ? paths : []).slice(0, 200).map(f => { try { return locateFile(f, { key, cwd, copy: open ? MAX_DOC : 0 }); } catch { return { missing: true }; } }) });
     }
     if (p === '/api/reveal' && req.method === 'POST') {
       const { cwd } = await body(req);
@@ -900,11 +1007,12 @@ server.on('error', async err => {
     console.error(`  Le port ${PORT} est déjà utilisé par un autre programme. Lance avec PORT=4848 par exemple.`);
     process.exit(1);
   }
-  throw err;
+  log('démarrage impossible', err.message); console.error(err.message); process.exit(1);
 });
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`\n  Claude Pilot est prêt : http://localhost:${PORT}\n  Claude Code utilisé : ${CLAUDE_BIN}\n  Données : ${DATA}\n`);
   if (OPEN_BROWSER) openBrowser(`http://localhost:${PORT}`);
+  log('démarrage', VERSION, process.platform, 'node', process.version, CLAUDE_BIN);
   readDesktopRecords();
   runScan();
 });

@@ -36,7 +36,7 @@ Claude Pilot tourne ensuite en arrière-plan. Relancer l'app rouvre simplement l
 
 1. Télécharge `Claude-Pilot-Windows.zip` depuis la page [Releases](../../releases). Fais un clic droit, puis **Extraire tout**, par exemple dans Documents.
 2. Dans le dossier, double-clique **Creer un raccourci sur le Bureau.cmd**. Tu n'as à le faire qu'une fois.
-3. Ouvre **Claude Pilot** depuis le Bureau. Garde la petite fenêtre noire ouverte (elle peut rester réduite) : la fermer arrête Claude Pilot.
+3. Ouvre **Claude Pilot** depuis le Bureau. Il tourne en arrière-plan, sans fenêtre à garder ouverte. Pour l’arrêter : **Réglages → Arrêter**.
 
 > **« Windows a protégé votre ordinateur » ?** Clique **Informations complémentaires**, puis **Exécuter quand même**.
 

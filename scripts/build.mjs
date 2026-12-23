@@ -77,6 +77,7 @@ if (process.platform === 'darwin') {
 const win = path.join(DIST, 'win', 'Claude Pilot');
 copyApp(path.join(win, 'app'));
 fs.copyFileSync(path.join(ROOT, 'assets', 'icon.ico'), path.join(win, 'app', 'icon.ico'));
+fs.copyFileSync(path.join(ROOT, 'scripts', 'launch.mjs'), path.join(win, 'app', 'launch.mjs'));
 const crlf = s => s.replace(/\r?\n/g, '\r\n');
 fs.writeFileSync(path.join(win, 'Lancer Claude Pilot.cmd'), crlf(`@echo off
 chcp 65001 >nul
@@ -84,7 +85,8 @@ title Claude Pilot
 cd /d "%~dp0app"
 where node >nul 2>nul
 if errorlevel 1 goto nonode
-node server.mjs --open
+echo   Demarrage de Claude Pilot...
+node launch.mjs
 if errorlevel 1 pause
 exit /b
 
@@ -115,7 +117,10 @@ Pour l'utiliser :
   1. Décompresse ce dossier où tu veux (par exemple dans Documents).
   2. Double-clique « Creer un raccourci sur le Bureau.cmd » (une seule fois).
   3. Ensuite, ouvre « Claude Pilot » depuis le Bureau : le tableau de bord s'ouvre dans ton navigateur.
-     Garde la petite fenêtre noire ouverte (réduite) : la fermer arrête Claude Pilot.
+     Claude Pilot tourne ensuite en arrière-plan : aucune fenêtre à garder ouverte.
+     Pour l'arrêter : Réglages > Arrêter.
+
+En cas de souci, le journal est ici : %APPDATA%\\Claude Pilot\\pilot.log
 
 Si Windows affiche « Windows a protégé votre ordinateur » :
   clique « Informations complémentaires » puis « Exécuter quand même ».

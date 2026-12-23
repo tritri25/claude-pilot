@@ -15,7 +15,7 @@ async function api(path, body) {
   // Claude Pilot a redémarré : la page a un ancien jeton, on la recharge (au plus une fois toutes les 15 s)
   if (r.status === 401) {
     let last = 0; try { last = +sessionStorage.getItem('pilot-reload') || 0; } catch {}
-    if (Date.now() - last > 15000) { try { sessionStorage.setItem('pilot-reload', Date.now()); } catch {} location.reload(); }
+    if (Date.now() - last > 15000) { try { sessionStorage.setItem('pilot-reload', Date.now()); sessionStorage.setItem('pilot-back', JSON.stringify({ id: S.current, text: $('#prompt')?.value || '' })); } catch {} location.reload(); }
   }
   if (!r.ok) throw new Error(j.error || 'Erreur ' + r.status);
   return j;
@@ -102,7 +102,7 @@ const S = {
   messages: new Map(), live: new Map(), // sessionId|'draft' -> live run
   composer: { task: null, model: '', effort: '', scope: true, open: false },
   openSteps: new Set(), showFolders: false,
-  docs: new Map(), attach: [], uploaded: new Set(), wasRunning: new Set(), done: loadDone(), planTexts: [], draftDocsKey: null, docsOpen: false, allDocs: null,
+  docs: new Map(), attach: [], uploaded: new Set(), wasRunning: new Set(), done: loadDone(), planTexts: [], found: new Map(), draftDocsKey: null, docsOpen: false, allDocs: null,
 };
 
 // Conversations terminées que tu n'as pas encore rouvertes (gardé dans ce navigateur)
@@ -153,7 +153,7 @@ function md(src) {
     .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
     .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<i>$2</i>')
     .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
-    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, l, p) => looksLikeFile(p.replace(/&amp;/g, '&')) ? fileLink(l, p) : `<code>${l}</code>`);
+    .replace(/!?\[([^\]]*)\]\((?:&lt;)?((?:[^()\n]|\([^()\n]*\))+?)(?:&gt;)?\)/g, (m, l, p) => looksLikeFile(p.replace(/&amp;/g, '&')) ? fileLink(l || p.split(/[\\/]/).pop(), p) : `<code>${l}</code>`);
   const out = []; let list = null; let table = null;
   const flushList = () => { if (list) { out.push(`<${list.t}>${list.items.map(i => `<li>${inline(i)}</li>`).join('')}</${list.t}>`); list = null; } };
   const flushTable = () => { if (table) { out.push('<table>' + table.map((r, i) => '<tr>' + r.map(c => i === 0 ? `<th>${inline(c)}</th>` : `<td>${inline(c)}</td>`).join('') + '</tr>').join('') + '</table>'); table = null; } };
@@ -201,7 +201,18 @@ async function loadSessions() {
     renderSide(); renderQuota();
     if (S.view === 'home') renderHomeData();
     if (S.view === 'session') renderSessionHead();
-  } catch (e) { $('#scanInfo').textContent = '⚠️ ' + e.message; }
+    offline(false);
+  } catch (e) { if (e instanceof TypeError) offline(true); else $('#scanInfo').textContent = '⚠️ ' + e.message; }
+}
+// Deux essais ratés de suite : Claude Pilot est arrêté. Le bandeau disparaît seul dès qu'il répond.
+function offline(down) {
+  offline.n = down ? (offline.n || 0) + 1 : 0;
+  let b = $('#offline');
+  if (offline.n < 2) { b?.remove(); return; }
+  if (b) return;
+  b = document.createElement('div'); b.id = 'offline'; b.className = 'offline';
+  b.innerHTML = '<span class="spin"></span><span><b>Claude Pilot est arrêté.</b> Rouvre l’application : cette page se reconnecte toute seule, rien n’est perdu.</span>';
+  document.body.appendChild(b);
 }
 const byId = id => S.sessions.find(s => s.id === id);
 
@@ -289,8 +300,10 @@ function renderSide() {
     h += `<button class="folder-row${open ? ' open' : ''}" data-folder="${esc(k)}">${ic('chev', 'chev')}<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(f.name)}</span><span class="n">${f.items.length}</span></button>`;
     if (open) h += `<div class="folder-children">${k !== '__scratch' ? `<button class="link-btn" data-newin="${esc(f.cwd)}">+ Nouvelle session ici</button>` : ''}${f.items.map(convHTML).join('')}</div>`;
   }
-  $('#sideList').innerHTML = h;
-  glide($('#sideList'), $('#sideList .conv.active'), 'conv');
+  if (renderSide.h !== h || !$('#sideList').children.length) { const g = $('#sideList > .glide'); $('#sideList').innerHTML = renderSide.h = h; if (g) $('#sideList').prepend(g); } // rien n'a changé : on ne touche à rien
+  const act = $('#sideList .conv.active');
+  glide($('#sideList'), act, 'conv');
+  $('#sideList > .glide')?.classList.toggle('run', !!act?.classList.contains('is-working'));
   const sc = S.scan;
   $('#scanInfo').textContent = sc.running && sc.total > 5 ? `Lecture de l'historique… ${sc.done}/${sc.total}` : '';
 }
@@ -351,6 +364,9 @@ async function openSession(id) {
   renderSessionView();
   if (!S.live.get(id)?.running) {
     try { const j = await api(`/api/session/${id}/messages`); S.messages.set(id, j.messages); } catch (e) { toast(e.message); }
+    if (S.current === id) renderMsgs(true);
+  } else if (!S.messages.has(id)) { // page rechargée pendant un travail : l'historique, puis le direct
+    try { const j = await api(`/api/session/${id}/messages?before=${S.live.get(id).startedAt || 0}`); S.messages.set(id, j.messages); } catch {}
     if (S.current === id) renderMsgs(true);
   }
 }
@@ -566,11 +582,11 @@ async function sendNow() {
   toast('Claude s’arrête et prend ton message…');
   await stopRun({ thenSendQueue: true }); // à la fin du travail en cours, la file part aussitôt
 }
-function follow(live, key) {
-  const es = new EventSource(`/api/run/${live.runId}/events?t=${T}`);
+function follow(live, key, cur = null) {
+  const es = new EventSource(`/api/run/${live.runId}/events?t=${T}&from=${live.seen || 0}`);
   live.es = es;
-  let cur = null;
   es.onmessage = ev => {
+    const n = +ev.lastEventId || 0; if (n && n <= (live.seen || 0)) return; live.seen = n; // déjà reçu avant une coupure
     const e = JSON.parse(ev.data);
     if (e.k === 'session') {
       live.sessionId = e.sessionId;
@@ -584,20 +600,30 @@ function follow(live, key) {
     else if (e.k === 'result') {
       cur = null;
       if (e.interrupted) live.items.push({ role: 'marker', text: 'Interrompu' });
-      else if (e.isError) live.items.push({ role: 'error', text: e.authError ? "Claude Code n'est pas connecté sur ce Mac (jeton expiré).\nOuvre un terminal, tape : claude   puis /login, et réessaie." : (e.text || 'Erreur') });
+      else if (e.isError) live.items.push(errItem(e, 'Erreur'));
       live.items.push({ role: 'result', text: `${(e.durationMs / 1000 || 0).toFixed(0)} s` });
-    } else if (e.k === 'error') live.items.push({ role: 'error', text: e.text });
+    } else if (e.k === 'error') live.items.push(errItem(e));
     else if (e.k === 'end') { live.running = false; live.thinking = false; es.close(); S.wasRunning.delete(live.sessionId);
+      for (const [k, v] of S.found) if (!v) S.found.delete(k); // un fichier introuvable au début a pu être créé depuis
       if (live.queue?.length && (!live.stopping || live.sendQueueAfterStop)) {
         const q = live.queue.splice(0), last = q[q.length - 1];
         setTimeout(() => send(q.map(m => m.text).join('\n\n'), { sessionId: live.sessionId, cwd: live.cwd, model: last.model, effort: last.effort, attach: q.flatMap(m => m.attach || []), fromQueue: true }), 300);
       } else markDone(live.sessionId);
       setTimeout(() => loadSessions().then(() => { if (!live.stopping && !live.queue?.length) autoCompact(live); }), 600); renderComposerState(); refreshDocsAfterRun(live); }
     const showing = (S.current && S.current === live.sessionId) || (!S.current && key === 'draft');
-    if (showing && S.view === 'session') renderMsgs();
+    if (showing && S.view === 'session') queueMsgs();
   };
-  es.onerror = () => { if (!live.running) es.close(); };
+  // Coupure (veille, réseau) : le navigateur se reconnecte seul et reprend où il en était.
+  // S'il abandonne, on réessaie ; et si le travail n'existe plus, loadSessions débloque la conversation.
+  es.onerror = () => {
+    if (!live.running) return es.close();
+    if (es.readyState !== EventSource.CLOSED) return;
+    setTimeout(() => { if (live.running && live.es === es) api('/api/runs').then(j => { if (j.runs.some(r => r.runId === live.runId)) follow(live, live.sessionId || key, cur); }, () => es.onerror()); }, 3000);
+  };
 }
+const errItem = (e, dflt) => e.authError
+  ? { role: 'error', login: true, text: "Claude n'est plus connecté à ton compte sur cet ordinateur.\nClique sur le bouton, termine la connexion dans ton navigateur, puis renvoie ton message." }
+  : { role: 'error', text: e.text || dflt };
 // « Stop » : Claude s'arrête pour de bon (la file d'attente ne part pas).
 // « Envoyer maintenant » (sendNow) : Claude s'arrête puis reçoit aussitôt les messages en attente.
 // Compactage automatique : au-delà du seuil choisi dans Réglages, Claude range l'essentiel
@@ -679,13 +705,14 @@ function renderSessionView() {
   $('#view-session').innerHTML = `<div class="s-main">
     <div class="s-head" id="sHead"></div>
     <div id="ctxBar"></div>
-    <div class="msgs" id="msgs"></div>
+    <div class="msgs" id="msgs" tabindex="-1"></div>
+    <div class="to-bottom"><button class="hidden" id="toBottom">${ic('arrow')} Revenir en bas</button></div>
     <div class="plan-wrap" id="planBox"></div>
     <div class="composer-wrap">${composerHTML({ withFolder: !s, placeholder: s ? 'Continue la conversation…' : 'Que veux-tu faire ?', sendLabel: 'Envoyer' })}</div>
   </div><aside class="docs-panel hidden" id="docsPanel"></aside><div class="drop-overlay hidden" id="dropOverlay"><div>${ic('file')}Dépose tes fichiers : ils sont rangés avec cette conversation et joints au prochain message</div></div>`;
   renderSessionHead();
   renderDocsPanel();
-  bindComposer($('#view-session'));
+  bindComposer($('#view-session')); bindScroll();
   renderMsgs(true); renderComposerState();
 }
 function renderSessionHead() {
@@ -723,9 +750,11 @@ function renderSessionHead() {
   $('#ctxBar').innerHTML = '';
 }
 const copyBtn = text => `<button class="msg-copy" data-copy="${esc(String(text).replace(SCOPE_TEXT, '').trim())}" title="Copier le message">${ic('copy')} Copier</button>`;
+const mdCache = new WeakMap(); // un message terminé ne change plus : on ne le recalcule pas à chaque mot
+function mdOnce(m) { const c = mdCache.get(m); if (c && c.t === m.text) return c.h; const h = md(m.text); mdCache.set(m, { t: m.text, h }); return h; }
 function msgHTML(m) {
   if (m.role === 'user') {
-    let text = m.text, files = m.attach || [];
+    let text = m.text.replace(SCOPE_TEXT, ''), files = m.attach || [];
     // dans l'historique, les fichiers joints sont listés à la fin du message envoyé à Claude
     const j = text.match(/\n\nDocuments joints \(lis-les si c’est utile pour la tâche\) :\n((?:- .+(?:\n|$))+)/);
     if (j) { files = files.concat(j[1].trim().split('\n').map(l => l.replace(/^- /, ''))); text = text.replace(j[0], ''); }
@@ -734,38 +763,76 @@ function msgHTML(m) {
       : `<button class="file-chip" data-file="${esc(f)}"><span class="doc-ic">${ic('file')}<small>${esc(extOf(f).slice(0, 4).toUpperCase())}</small></span><span>${esc(f.split(/[\\/]/).pop())}</span></button>`).join('')}</div>` : '';
     return `<div class="msg user">${box}${text.trim() ? `<div class="bubble">${esc(text)}</div>${copyBtn(text)}` : ''}</div>`;
   }
-  if (m.role === 'assistant') return `<div class="msg assistant"><div class="bubble">${md(m.text)}</div>${m.streaming ? '' : copyBtn(m.text)}</div>`;
+  if (m.role === 'assistant') return `<div class="msg assistant"><div class="bubble">${m.streaming ? md(m.text) : mdOnce(m)}</div>${m.streaming ? '' : citedHTML(m.text) + copyBtn(m.text)}</div>`;
   if (m.role === 'marker') return `<div class="msg marker"><span>${esc(m.text)}</span></div>`;
-  if (m.role === 'error') return `<div class="msg error"><div class="bubble">${esc(m.text)}</div></div>`;
+  if (m.role === 'error') return `<div class="msg error"><div class="bubble">${esc(m.text)}${m.login ? '<br><button class="btn btn-sm btn-primary" data-login style="margin-top:10px">Reconnecter Claude</button>' : ''}</div></div>`;
   if (m.role === 'result') return `<div class="msg result">${esc(m.text)}</div>`;
   return '';
 }
+// Suivre la fin de la conversation : oui tant que tu es en bas, non dès que tu remontes lire
+let stick = true;
+function bindScroll() {
+  const box = $('#msgs'), btn = $('#toBottom'); let last = box.scrollTop;
+  const gap = () => box.scrollHeight - box.scrollTop - box.clientHeight;
+  const upd = () => btn.classList.toggle('hidden', stick || gap() < 40);
+  const leave = () => { if (box.scrollHeight > box.clientHeight + 4) { stick = false; upd(); } };
+  box.addEventListener('wheel', e => { if (e.deltaY < 0) leave(); }, { passive: true });
+  box.addEventListener('keydown', e => { if (/^(ArrowUp|PageUp|Home)$/.test(e.key)) leave(); });
+  box.addEventListener('scroll', () => {
+    const t = box.scrollTop;
+    if (t < last - 1 && gap() >= 40) stick = false; else if (t > last && gap() < 40) stick = true;
+    last = t; upd();
+  }, { passive: true });
+  // une image qui finit de charger allonge la page : on reste en bas si on y était
+  box.addEventListener('load', () => { if (stick) box.scrollTop = box.scrollHeight; }, true);
+  btn.onclick = () => { stick = true; box.scrollTo({ top: box.scrollHeight, behavior: 'smooth' }); upd(); };
+  bindScroll.upd = upd;
+}
+// Pendant que Claude écrit, au plus un affichage toutes les 60 ms
+function queueMsgs() { if (!queueMsgs.t) queueMsgs.t = setTimeout(() => { queueMsgs.t = 0; if (S.view === 'session') renderMsgs(); }, 60); }
+// Ne remplace que les blocs qui ont changé : le reste de la conversation ne bouge pas
+function patchMsgs(box, parts) {
+  const old = box._parts;
+  if (!old || box.children.length !== old.length) box.innerHTML = parts.join('');
+  else {
+    const tpl = document.createElement('template');
+    const el = h => { tpl.innerHTML = h; return tpl.content.firstElementChild; };
+    for (let i = 0; i < parts.length; i++) {
+      if (i >= old.length) box.appendChild(el(parts[i]));
+      else if (old[i] !== parts[i]) box.children[i].replaceWith(el(parts[i]));
+    }
+    while (box.children.length > parts.length) box.lastElementChild.remove();
+  }
+  box._parts = parts;
+}
 function renderMsgs(forceBottom) {
   const box = $('#msgs'); if (!box) return;
+  if (forceBottom) stick = true;
   const sel = window.getSelection();
   if (!forceBottom && sel && !sel.isCollapsed && box.contains(sel.anchorNode)) { clearTimeout(renderMsgs.t); renderMsgs.t = setTimeout(() => renderMsgs(), 800); return; }
-  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 160;
   const key = S.current || 'draft';
   const hist = S.current ? (S.messages.get(S.current) || null) : [];
   const live = S.live.get(key);
   const items = [...(hist || []), ...(live ? live.items : [])];
   renderPlan(live, items);
-  if (hist === null && !live) { box.innerHTML = `<div class="empty">Chargement de la conversation…</div>`; return; }
-  if (!items.length) { box.innerHTML = `<div class="empty">${PILO.replace('class="pilo"', 'class="pilo big-pilo"')}<div class="big">Nouvelle session</div>${S.draftCwd ? 'dans <b>' + esc(S.draftCwd.split('/').pop()) + '</b>. ' : ''}Décris ta tâche, le modèle et l’effort sont choisis pour toi.</div>`; return; }
+  if (hist === null && !live) { box._parts = null; box.innerHTML = `<div class="empty">Chargement de la conversation…</div>`; return; }
+  if (!items.length) { box._parts = null; box.innerHTML = `<div class="empty">${PILO.replace('class="pilo"', 'class="pilo big-pilo"')}<div class="big">Nouvelle session</div>${S.draftCwd ? 'dans <b>' + esc(S.draftCwd.split('/').pop()) + '</b>. ' : ''}Décris ta tâche, le modèle et l’effort sont choisis pour toi.</div>`; return; }
   S.planTexts = [];
   const from = Math.max(0, items.length - 400);
-  let h = from ? `<div class="msg marker"><span>${from} éléments plus anciens masqués</span></div>` : '';
+  const h = []; const add = x => { if (x) h.push(x); };
+  if (from) add(`<div class="msg marker"><span>${from} éléments plus anciens masqués</span></div>`);
   for (let i = from; i < items.length;) {
     if (items[i].role === 'tool') {
       const start = i; while (i < items.length && items[i].role === 'tool') i++;
-      h += stepsHTML(items.slice(start, i), `${key}:${start}`, live, i === items.length);
-      h += filesRowHTML(items.slice(start, i));
-    } else h += msgHTML(items[i++]);
+      add(stepsHTML(items.slice(start, i), `${key}:${start}`, live, i === items.length));
+      add(filesRowHTML(items.slice(start, i)));
+    } else add(msgHTML(items[i++]));
   }
   const last = items[items.length - 1];
-  if (live?.running && (live.thinking || last.role !== 'tool') && !(last.role === 'assistant' && last.streaming)) h += `<div class="msg working">${PILO.replace('class="pilo"', 'class="pilo bob"')}Claude réfléchit…</div>`;
-  box.innerHTML = h;
-  if (forceBottom || nearBottom) box.scrollTop = box.scrollHeight;
+  if (live?.running && (live.thinking || last.role !== 'tool') && !(last.role === 'assistant' && last.streaming)) add(`<div class="msg working">${PILO.replace('class="pilo"', 'class="pilo bob"')}Claude réfléchit…</div>`);
+  patchMsgs(box, h);
+  if (stick) box.scrollTop = box.scrollHeight;
+  bindScroll.upd?.();
 }
 // Plan de Claude (TodoWrite) : visible pendant et juste après un run
 function renderPlan(live, items) {
@@ -866,11 +933,7 @@ async function renderTrack() {
   const th = (k, l, num) => `<th class="${num ? 'num' : ''}" data-sort="${k}">${l}${key === k ? (dir < 0 ? ' ↓' : ' ↑') : ''}</th>`;
   el.innerHTML = `<div class="page">
     <div class="page-head"><h1>Suivi</h1><div data-quota>${quotaPill()}</div></div>
-    <div class="card">
-      <div class="card-head"><h2>Tes limites sur 30 jours</h2><span class="tag">mesuré</span></div>
-      <div id="quotaChart"><div class="note">Chargement…</div></div>
-      <div class="legend"><span><i style="background:#7C3AED"></i>Limite 5 h</span><span><i style="background:#3F3F46"></i>Limite semaine</span></div>
-    </div>
+    <div class="card quota" id="quotaChart"></div>
     <div class="grid2">
       <div class="card"><div class="card-head"><h2>Par dossier</h2><span class="tag">part de ta conso</span></div><div class="bars">${usageBars(byFolder, () => '#7C3AED')}</div></div>
       <div class="card"><div class="card-head"><h2>Par modèle</h2><span class="tag">part de ta conso</span></div><div class="bars">${usageBars(byModel, MODEL_COLORS)}</div></div>
@@ -883,25 +946,106 @@ async function renderTrack() {
     </div>
   </div>`;
   $$('th[data-sort]', el).forEach(h => h.onclick = () => { const k = h.dataset.sort; S.sort = { key: k, dir: S.sort.key === k ? -S.sort.dir : -1 }; renderTrack(); });
-  try { const q = await api('/api/quota'); const c = $('#quotaChart'); if (c) c.innerHTML = quotaChart(q.samples); } catch {}
+  const first = !S.samples;
+  if (!first) drawQuota(false);
+  try { S.samples = (await api('/api/quota')).samples; drawQuota(first); } catch {}
 }
-function quotaChart(samples) {
-  const since = Date.now() - 30 * 864e5;
-  const pts = samples.filter(s => s.t >= since);
-  if (pts.length < 2) return '<div class="note">Pas assez de relevés sur les 30 derniers jours.</div>';
-  const W = 900, H = 220, P = { l: 40, r: 10, t: 14, b: 26 };
-  const x0 = pts[0].t, x1 = Date.now();
-  const X = t => P.l + (t - x0) / (x1 - x0) * (W - P.l - P.r);
-  const Y = v => P.t + (1 - v / 100) * (H - P.t - P.b);
-  // on coupe la courbe quand il n'y a pas eu de relevé pendant plus de 12 h
-  const line = k => pts.map((p, i) => `${i && p.t - pts[i - 1].t < 12 * 36e5 ? 'L' : 'M'}${X(p.t).toFixed(1)},${Y(p[k]).toFixed(1)}`).join('');
-  let grid = '';
-  for (const v of [0, 50, 100]) grid += `<line x1="${P.l}" x2="${W - P.r}" y1="${Y(v)}" y2="${Y(v)}" stroke="#ECECEE" stroke-width="1"/><text x="${P.l - 8}" y="${Y(v) + 4}" text-anchor="end" font-size="11" fill="#A1A1AA">${v}%</text>`;
-  let ticks = '';
-  for (let i = 0; i <= 5; i++) { const t = x0 + (x1 - x0) * i / 5; ticks += `<text x="${X(t)}" y="${H - 6}" text-anchor="middle" font-size="11" fill="#A1A1AA">${new Date(t).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' })}</text>`; }
-  const dots = (k, c) => pts.map(p => `<circle cx="${X(p.t).toFixed(1)}" cy="${Y(p[k]).toFixed(1)}" r="2.5" fill="${c}"><title>${new Date(p.t).toLocaleString('fr-FR')} : ${p[k]}%</title></circle>`).join('');
-  return `<svg class="chart" viewBox="0 0 ${W} ${H}">${grid}${ticks}<path d="${line('week')}" fill="none" stroke="#3F3F46" stroke-width="2" stroke-linejoin="round"/><path d="${line('fiveHour')}" fill="none" stroke="#7C3AED" stroke-width="2" stroke-linejoin="round"/>${dots('week', '#3F3F46')}${dots('fiveHour', '#7C3AED')}</svg>`;
+// ----- Graphique des limites : la semaine en courbe, les pics de la limite 5 h en barres, même axe de temps -----
+const SPANS = [{ d: 1, l: '24 h', step: 36e5 }, { d: 7, l: '7 jours', step: 6 * 36e5 }, { d: 30, l: '30 jours', step: 864e5 }];
+const dayStart = t => new Date(t).setHours(0, 0, 0, 0);
+function buckets(span) {
+  const now = Date.now(), out = [];
+  if (span.d === 1) { const h = Math.floor(now / 36e5) * 36e5; for (let i = 23; i >= 0; i--) out.push([h - i * 36e5, h - (i - 1) * 36e5]); return out; }
+  for (let i = span.d - 1; i >= 0; i--) { // jour par jour à l'heure locale (un changement d'heure ne décale rien)
+    const d = new Date(dayStart(now)); d.setDate(d.getDate() - i);
+    const n = 864e5 / span.step;
+    for (let k = 0; k < n; k++) { const a = new Date(d), b = new Date(d); a.setHours(k * 24 / n); b.setHours((k + 1) * 24 / n); if (+a <= now) out.push([+a, +b]); }
+  }
+  return out;
 }
+function drawQuota(anim) {
+  const box = $('#quotaChart'); if (!box) return;
+  const span = SPANS.find(x => x.d === S.span) || SPANS[1];
+  const all = S.samples || [], q = all[all.length - 1];
+  const bk = buckets(span), x0 = bk[0][0], x1 = Math.max(Date.now(), bk[bk.length - 1][1]);
+  const pts = all.filter(p => p.t >= x0);
+  const when = t => t && t > Date.now() ? 'Remise à zéro ' + new Date(t).toLocaleString('fr-FR', { weekday: 'long', hour: '2-digit', minute: '2-digit' }) : q ? 'Relevé ' + ago(q.t) : '';
+  const peak = pts.reduce((a, p) => p.fiveHour > (a?.fiveHour ?? -1) ? p : a, null);
+  const lvl = v => v >= 80 ? ' bad' : '';
+  const tile = (l, v, sub, meter) => `<div class="q-tile"><div class="q-l">${l}</div><div class="q-v">${v ?? '—'}<small>%</small></div>${meter ? `<div class="q-m"><i class="${lvl(v)}" style="width:${v || 0}%"></i></div>` : ''}<div class="q-s">${sub}</div></div>`;
+  box.innerHTML = `<div class="card-head"><h2>Tes limites</h2><div class="seg">${SPANS.map(x => `<button class="${x === span ? 'on' : ''}" data-span="${x.d}">${x.l}</button>`).join('')}</div></div>
+    <div class="q-tiles">${tile('Semaine', q?.week, when(q?.weekReset), true)}${tile('Limite 5 h', q?.fiveHour, when(q?.fiveReset), true)}${tile('Plus gros pic 5 h', peak?.fiveHour, peak ? new Date(peak.t).toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' }) : 'Aucun relevé')}</div>
+    <div class="q-plot${anim ? ' anim' : ''}"></div>`;
+  $$('[data-span]', box).forEach(b => b.onclick = () => { S.span = +b.dataset.span; drawQuota(true); });
+  const plot = $('.q-plot', box);
+  if (!pts.length) { plot.innerHTML = `<div class="note" style="padding:40px 0;text-align:center">Aucun relevé sur cette période. Le graphique se remplit à chaque réponse de Claude.</div>`; return; }
+
+  const W = Math.max(320, plot.clientWidth), L = 42, R = 14, T1 = 30, H1 = 170, T2 = T1 + H1 + 58, H2 = 84, H = T2 + H2 + 28;
+  const X = t => L + (t - x0) / (x1 - x0) * (W - L - R), top = [25, 50, 100].find(m => m >= Math.max(...pts.map(p => p.week)) * 1.05) || 100, Y = v => T1 + (1 - v / top) * H1, Y2 = v => T2 + (1 - v / 100) * H2;
+  const n = v => v.toFixed(1);
+  // courbe de la semaine : retombe à zéro au moment exact de la remise à zéro ; coupée après 36 h sans relevé
+  const runs = [[]]; let holes = '';
+  pts.forEach((p, i) => {
+    const a = pts[i - 1], cur = runs[runs.length - 1];
+    if (a && a.weekReset && a.weekReset > a.t && a.weekReset <= p.t && p.week < a.week) {
+      if (a.weekReset - a.t < 36 * 36e5) cur.push([X(a.weekReset), Y(a.week)]);
+      runs.push(p.t - a.weekReset < 36 * 36e5 ? [[X(a.weekReset), Y(0)]] : []);
+    } else if (a && (p.t - a.t > 36 * 36e5 || p.week < a.week - 5)) {
+      if (p.week >= a.week - 5) holes += `<path class="q-hole" d="M${n(X(a.t))},${n(Y(a.week))}L${n(X(p.t))},${n(Y(p.week))}"/>`; // pas de relevé entre les deux
+      runs.push([]);
+    }
+    runs[runs.length - 1].push([X(p.t), Y(p.week)]);
+  });
+  const path = r => 'M' + r.map(([x, y]) => n(x) + ',' + n(y)).join('L');
+  const area = runs.filter(r => r.length > 1).map(r => `<path class="q-area" d="${path(r)}L${n(r[r.length - 1][0])},${Y(0)}L${n(r[0][0])},${Y(0)}Z" fill="url(#qg)"/>`).join('');
+  const line = runs.map(r => r.length > 1 ? `<path class="q-line" pathLength="1" d="${path(r)}"/>` : r.length ? `<circle cx="${n(r[0][0])}" cy="${n(r[0][1])}" r="3" fill="#7C3AED"/>` : '').join('');
+  // barres : le plus haut de la limite 5 h dans chaque tranche
+  const peaks = bk.map(([a, b]) => { const v = pts.filter(p => p.t >= a && p.t < b).map(p => p.fiveHour); return v.length ? Math.max(...v) : null; });
+  const slot = (W - L - R) / bk.length, bw = Math.min(24, Math.max(3, slot - 4));
+  const bars = peaks.map((v, i) => {
+    if (v == null) return '';
+    const x = (X(bk[i][0]) + X(bk[i][1])) / 2 - bw / 2, h = Math.max(2, v / 100 * H2), y = T2 + H2 - h, r = Math.min(4, bw / 2, h);
+    return `<path class="q-bar${lvl(v)}" style="animation-delay:${i * 12}ms" d="M${n(x)},${T2 + H2}V${n(y + r)}q0,${-r} ${r},${-r}h${n(bw - 2 * r)}q${r},0 ${r},${r}V${T2 + H2}Z"/>`;
+  }).join('');
+  const grid = (y, vs) => vs.map(v => `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" class="q-grid"/><text x="${L - 10}" y="${y(v) + 4}" text-anchor="end">${v} %</text>`).join('');
+  const every = Math.ceil(bk.length / Math.min(8, W / 80));
+  const ticks = bk.map(([a], i) => {
+    const show = span.d === 7 ? new Date(a).getHours() === 0 : (bk.length - 1 - i) % every === 0; if (!show) return '';
+    const lab = span.d === 1 ? new Date(a).getHours() + ' h' : new Date(a).toLocaleDateString('fr-FR', span.d === 7 ? { weekday: 'short', day: 'numeric' } : { day: 'numeric', month: 'short' });
+    const mid = span.d === 7 ? X(a) + slot * 2 : X(a) + slot / 2;
+    return `<text x="${n(Math.min(mid, W - R - 16))}" y="${H - 6}" text-anchor="middle">${lab}</text>`;
+  }).join('');
+  const e = pts[pts.length - 1], ex = X(e.t), ey = Y(e.week);
+  plot.innerHTML = `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Limite semaine : ${e.week} %. Limite 5 h : ${e.fiveHour} %.">
+    <defs><linearGradient id="qg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#7C3AED" stop-opacity=".28"/><stop offset="1" stop-color="#7C3AED" stop-opacity=".02"/></linearGradient>
+    <linearGradient id="qb" gradientUnits="userSpaceOnUse" x1="0" y1="${T2}" x2="0" y2="${T2 + H2}"><stop offset="0" stop-color="#7C3AED"/><stop offset="1" stop-color="#A78BFA"/></linearGradient></defs>
+    <text x="0" y="12" class="q-h">Limite de la semaine</text>${grid(Y, top === 25 ? [0, 10, 20] : [0, top / 2, top])}${holes}${area}${line}
+    <text x="0" y="${T2 - 18}" class="q-h">Limite 5 h, au plus haut</text><text x="${W - R}" y="${T2 - 18}" text-anchor="end">rouge à partir de 80 %</text>${grid(Y2, [0, 100])}${bars}${ticks}
+    <circle class="q-halo" cx="${n(ex)}" cy="${n(ey)}" r="5"/><circle cx="${n(ex)}" cy="${n(ey)}" r="5" fill="#7C3AED" stroke="#fff" stroke-width="2"/>
+    <g class="q-cross" style="display:none"><line y1="${T1}" y2="${T2 + H2}"/><circle r="5" fill="#7C3AED" stroke="#fff" stroke-width="2"/></g></svg><div class="q-tip hidden"></div>`;
+  // survol : la barre sous la souris et le relevé le plus proche
+  const cross = $('.q-cross', plot), tip = $('.q-tip', plot), barEls = $$('.q-bar', plot);
+  const barAt = peaks.map((v, i) => v == null ? null : barEls[peaks.slice(0, i).filter(x => x != null).length]);
+  const leave = () => { cross.style.display = 'none'; tip.classList.add('hidden'); barEls.forEach(b => b.classList.remove('dim')); };
+  plot.onpointerleave = leave;
+  plot.onpointermove = ev => {
+    const x = ev.clientX - plot.getBoundingClientRect().left;
+    if (x < L || x > W - R) return leave();
+    const t = x0 + (x - L) / (W - L - R) * (x1 - x0), i = bk.findIndex(([a, b]) => t >= a && t < b);
+    const inBk = i < 0 ? [] : pts.filter(p => p.t >= bk[i][0] && p.t < bk[i][1]), hasPt = inBk.length > 0;
+    const near = hasPt && inBk.reduce((a, p) => Math.abs(p.t - t) < Math.abs(a.t - t) ? p : a), px = hasPt ? X(near.t) : x;
+    cross.style.display = ''; const cx = hasPt ? px : x;
+    cross.firstElementChild.setAttribute('x1', cx); cross.firstElementChild.setAttribute('x2', cx);
+    cross.lastElementChild.style.display = hasPt ? '' : 'none'; cross.lastElementChild.setAttribute('cx', px); if (hasPt) cross.lastElementChild.setAttribute('cy', Y(near.week));
+    barEls.forEach(b => b.classList.toggle('dim', !!barAt[i] && b !== barAt[i]));
+    const v = peaks[i];
+    tip.innerHTML = `<b>${new Date(hasPt ? near.t : t).toLocaleString('fr-FR', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</b>
+      ${hasPt ? `<span>Semaine<em>${near.week} %</em></span>` : ''}${v != null ? `<span>Pic 5 h<em>${v} %</em></span>` : hasPt ? '' : '<span>Pas de relevé</span>'}`;
+    tip.classList.remove('hidden');
+    tip.style.left = Math.min(Math.max(cx, 85), W - 85) + 'px';
+  };
+}
+window.addEventListener('resize', () => { clearTimeout(drawQuota.t); drawQuota.t = setTimeout(() => { if (S.view === 'track') drawQuota(false); }, 150); });
 
 // ================== Réglages ==================
 async function renderLibrary() {
@@ -1158,10 +1302,63 @@ function resolvePath(p) {
   const cwd = s?.cwd || S.draftCwd;
   return cwd ? cwd.replace(/[\\/]$/, '') + '/' + p.replace(/^\.\//, '') : null;
 }
-const looksLikeFile = c => /^(~[\\/]|\/|[A-Za-z]:[\\/]|\.\/)?[^\s<>"'`|*?]+\.[a-z0-9]{1,6}$/i.test(c) && !/^https?:/.test(c) && /[\\/]|\.(html?|pdf|md|png|jpe?g|gif|svg|webp|csv|txt|mp4|mov|mp3|wav|docx?|xlsx?|pptx?|json|zip)$/i.test(c);
+// Un chemin complet peut contenir des espaces (« /Users/moi/Mon dossier/photo.png »), un nom seul non
+const looksLikeFile = c => !/^https?:/.test(c) && (/^(~[\\/]|\/|[A-Za-z]:[\\/])[^<>"'`|*?\n]+\.[a-z0-9]{1,6}$/i.test(c)
+  || /^(\.\/)?[^\s<>"'`|*?]+\.[a-z0-9]{1,6}$/i.test(c) && /[\\/]|\.(html?|pdf|md|png|jpe?g|gif|svg|webp|csv|txt|mp4|mov|mp3|wav|docx?|xlsx?|pptx?|json|zip)$/i.test(c));
+
+// ----- Fichiers cités par Claude : montrés sous sa réponse (images et vidéos en grand, le reste en vignette) -----
+// S.found : ce que le serveur a trouvé pour chaque fichier (chemin réel, ou false s'il est introuvable)
+const SHOW_RE = /\.(png|jpe?g|gif|webp|avif|svg|mp4|webm|mov|m4v|mp3|m4a|wav|ogg|pdf|docx?|xlsx?|pptx?)$/i;
+const docsCtx = () => ({ key: currentDocsKey(), cwd: (S.current && byId(S.current)?.cwd) || S.draftCwd || '' });
+function citedFiles(text) {
+  const out = new Set(), src = String(text || '').replace(/```[\s\S]*?```/g, '');
+  for (const re of [/\]\(<?((?:[^()\n<>]|\([^()\n]*\))+)>?\)/g, /`([^`\n]+)`/g, /(?:^|[\s(«"])((?:~[\\/]|\/|[A-Za-z]:[\\/])[^\s`"<>|*?]+)/g])
+    for (const m of src.matchAll(re)) { const p = m[1].trim().replace(/[.,;:)]+$/, ''); if (SHOW_RE.test(p) && looksLikeFile(p)) out.add(p); }
+  return [...out].slice(0, 12);
+}
+function citedHTML(text) {
+  const { key } = docsCtx(), seen = new Set();
+  let media = '', chips = '';
+  for (const p of citedFiles(text)) {
+    const hit = S.found.get(key + '|' + p);
+    if (hit === undefined) { wantFiles(p); continue; }
+    if (!hit || seen.has(hit)) continue; seen.add(hit);
+    const name = esc(hit.split(/[\\/]/).pop()), kind = VIEW_KIND(extOf(hit)), f = esc(hit);
+    if (kind === 'image' || extOf(hit) === 'svg') media += `<figure class="shot"><img src="${viewUrl(hit)}" alt="${name}" data-file="${f}" title="Cliquer pour agrandir"><figcaption>${name}</figcaption></figure>`;
+    else if (kind === 'video') media += `<figure class="shot"><video src="${viewUrl(hit)}" controls preload="metadata"></video><figcaption>${name}</figcaption></figure>`;
+    else if (kind === 'audio') media += `<audio class="shot-audio" src="${viewUrl(hit)}" controls preload="metadata"></audio>`;
+    else chips += `<button class="file-chip" data-file="${f}"><span class="doc-ic">${ic('file')}<small>${esc(extOf(hit).slice(0, 4).toUpperCase())}</small></span><span>${name}</span><b>Voir</b></button>`;
+  }
+  return (media ? `<div class="shots">${media}</div>` : '') + (chips ? `<div class="files-row" style="margin-top:8px">${chips}</div>` : '');
+}
+// Les demandes d'un même affichage partent ensemble
+function wantFiles(p) {
+  const { key, cwd } = docsCtx(), id = key + '|' + p;
+  S.found.set(id, null);
+  const q = wantFiles.q = wantFiles.q || { key, cwd, paths: [] };
+  if (q.key !== key) { S.found.delete(id); return; }
+  q.paths.push(p);
+  clearTimeout(wantFiles.t);
+  wantFiles.t = setTimeout(async () => {
+    wantFiles.q = null;
+    try {
+      const { files } = await api('/api/locate', { paths: q.paths, key: q.key, cwd: q.cwd });
+      q.paths.forEach((x, i) => S.found.set(q.key + '|' + x, files[i]?.path || false));
+      if (files.some(f => f.path)) renderMsgs();
+    } catch { q.paths.forEach(x => S.found.delete(q.key + '|' + x)); }
+  }, 30);
+}
 async function openViewer(p, opt = {}) {
-  const file = opt.text != null ? '' : resolvePath(p);
-  if (opt.text == null && !file) { toast('Impossible de trouver ce fichier'); return; }
+  // le serveur retrouve le fichier ; s'il est hors de la conversation, il en met une copie dans ses Documents
+  const ctx = docsCtx();
+  let file = '', hit = null;
+  if (opt.text == null) {
+    try { hit = (await api('/api/locate', { paths: [p], ...ctx, open: true })).files[0]; }
+    catch {} // serveur pas encore redémarré après une mise à jour : on tente l'adresse telle quelle
+    file = hit?.path || resolvePath(p) || String(p);
+    if (hit?.path) S.found.set(ctx.key + '|' + p, hit.path);
+    if (hit?.copied) { toast('Copié dans les Documents de la conversation'); loadDocs(ctx.key).then(() => { renderDocsBtn(); renderMsgs(); }, () => {}); }
+  }
   const name = opt.name || file.split(/[\\/]/).pop(), ext = opt.text != null ? 'md' : extOf(file), kind = VIEW_KIND(ext), url = file ? viewUrl(file) : '';
   closeViewer();
   const box = document.createElement('div');
@@ -1195,7 +1392,7 @@ async function openViewer(p, opt = {}) {
   if (opt.text != null) { body.innerHTML = `<div class="md-view">${md(opt.text)}</div>`; return; }
   // vérifier que le fichier est accessible avant d'afficher
   let r; try { r = await fetch(url, { method: kind === 'text' || kind === 'md' ? 'GET' : 'HEAD' }); } catch {}
-  if (!r || !r.ok) { body.innerHTML = `<div class="viewer-msg">${ic('file')}<b>Fichier introuvable</b>Il a peut-être été déplacé, ou il se trouve hors des dossiers de tes conversations.</div>`; return; }
+  if (!r || !r.ok) { $$('.viewer-head [data-vact]:not([data-vact="close"]), .viewer-head a', box).forEach(x => x.remove()); body.innerHTML = `<div class="viewer-msg">${ic('file')}<b>${hit?.outside ? 'Fichier protégé' : 'Ce fichier n’existe plus'}</b>${hit?.outside ? 'Il est dans un dossier privé du système (ou dépasse 200 Mo), Pilot ne l’ouvre pas.' : 'Il a été déplacé, renommé ou effacé. Demande à Claude de le remettre dans les Documents de la conversation.'}<button class="btn btn-primary" data-docreveal="${esc(ctx.key)}" style="margin-top:14px">${ic('folder')} Ouvrir le dossier de la conversation</button></div>`; return; }
   // Les pages sont isolées par le serveur (en-tête « sandbox ») : elles ne peuvent pas toucher au tableau de bord.
   if (kind === 'page' || kind === 'pdf') body.innerHTML = `<iframe src="${url}" title="${esc(name)}"></iframe>`;
   else if (kind === 'image') body.innerHTML = `<img src="${url}" alt="${esc(name)}">`;
@@ -1359,11 +1556,12 @@ function startRename(id, el) {
   el.replaceWith(input); input.focus(); input.select();
   let done = false;
   const finish = async save => {
-    if (done) return; done = true;
+    if (done) return; done = true; renderSide.h = null;
     const t = input.value.trim();
     if (save && t && t !== s.title) {
       try { await api('/api/rename', { id, title: t }); s.title = t; toast('Conversation renommée'); } catch (e) { toast(e.message); }
     }
+    input.replaceWith(el);
     renderSide(); if (S.view === 'session') renderSessionHead(); if (S.view === 'home') renderHomeData();
   };
   input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); finish(true); } if (e.key === 'Escape') finish(false); });
@@ -1380,6 +1578,7 @@ document.addEventListener('click', e => {
   const qd = e.target.closest('[data-qdel]'); if (qd) { const l = S.live.get(S.current || 'draft'); l?.queue?.splice(+qd.dataset.qdel, 1); renderQueue(); return; }
   const pl = e.target.closest('[data-plan]'); if (pl) { openViewer('', { text: S.planTexts[+pl.dataset.plan] || '', name: 'Plan de Claude', sub: 'Proposé en mode plan' }); return; }
   const vw = e.target.closest('[data-file]'); if (vw) { e.preventDefault(); openViewer(vw.dataset.file); return; }
+  if (e.target.closest('[data-login]')) { api('/api/login', {}).then(() => toast('Une fenêtre s’ouvre : suis les étapes pour te reconnecter'), err => toast(err.message)); return; }
   const cp = e.target.closest('[data-copy]'); if (cp) { copy(cp.dataset.copy); return; }
   const pin = e.target.closest('[data-pin]'); if (pin) { e.stopPropagation(); togglePin(pin.dataset.pin); return; }
   if (e.target.closest('[data-act="docs"]')) { S.docsOpen = !S.docsOpen; renderDocsPanel(); return; }
@@ -1430,7 +1629,13 @@ document.addEventListener('keydown', e => {
   // reprendre l'affichage des runs encore actifs (ex. après rechargement de la page)
   try {
     const { runs } = await api('/api/runs');
-    for (const r of runs) if (r.sessionId) { const live = { running: true, items: [], runId: r.runId, sessionId: r.sessionId }; S.live.set(r.sessionId, live); follow(live, r.sessionId); }
+    for (const r of runs) if (r.sessionId) { const live = { running: true, thinking: true, startedAt: r.startedAt, cwd: r.cwd, items: r.prompt ? [{ role: 'user', text: r.prompt.replace(SCOPE_TEXT, '') }] : [], runId: r.runId, sessionId: r.sessionId }; S.live.set(r.sessionId, live); follow(live, r.sessionId); }
+  } catch {}
+  // page rechargée parce que Claude Pilot a redémarré : on revient où tu étais, avec ton texte
+  try {
+    const back = JSON.parse(sessionStorage.getItem('pilot-back') || 'null'); sessionStorage.removeItem('pilot-back');
+    if (back?.id && byId(back.id)) await openSession(back.id);
+    if (back?.text && $('#prompt')) { $('#prompt').value = back.text; autoGrow($('#prompt')); }
   } catch {}
   setInterval(() => { if (document.visibilityState === 'visible') loadSessions(); }, 6000);
 })();
