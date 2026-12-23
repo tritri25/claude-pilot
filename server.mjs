@@ -41,7 +41,7 @@ const STATE_FILE = path.join(DATA, 'state.json');
 const CACHE_FILE = path.join(DATA, 'cache.json');
 
 // ---------- état (épingles, profil, préférences) ----------
-const defaultState = { pins: [], profile: 'equilibre', lastCwd: '', permissionMode: 'auto', showArchived: false, titles: {}, unpins: [], docDirs: {}, customRoutes: {}, autoCompact: 250000, userTasks: [] };
+const defaultState = { pins: [], profile: 'equilibre', lastCwd: '', permissionMode: 'auto', showArchived: false, titles: {}, unpins: [], docDirs: {}, customRoutes: {}, autoCompact: 250000, userTasks: [], sync: {} };
 let state = { ...defaultState, ...readJSON(STATE_FILE, {}) };
 function saveState() { writeSafe(STATE_FILE, JSON.stringify(state, null, 2)); }
 // Écrit à côté puis remplace : le fichier n'est jamais à moitié écrit. Sous Windows un antivirus peut
@@ -742,6 +742,90 @@ function stopRunProcess(run) {
   run.killTimer = setTimeout(() => { if (!run.ended) { try { run.proc.stdout.destroy(); run.proc.stderr.destroy(); } catch {} run.finish(null); } }, 7000);
 }
 
+// ---------- plusieurs ordinateurs ----------
+// Un dossier synchronisé (Google Drive…) sert de boîte aux lettres : machines/<id>.json dit qui existe,
+// envoi/<id>/<message>.json contient une demande pour cet ordinateur. Chaque demande est chiffrée avec le
+// code choisi par l'utilisateur : sans ce code, personne ne peut lire ni faire exécuter quoi que ce soit.
+const SYNC_AGE = 7 * 864e5, SYNC_MAX = 15e6;
+let syncError = '', syncBusy = false, syncSeen = 0;
+const syncOn = () => !!(state.sync?.dir && state.sync.code && state.sync.id);
+const syncPath = (...p) => path.join(state.sync.dir, 'Claude Pilot', ...p);
+const syncKeys = new Map();
+function syncKey() { const c = state.sync.code; if (!syncKeys.has(c)) syncKeys.set(c, crypto.scryptSync(c, 'claude-pilot-sync', 32)); return syncKeys.get(c); }
+function seal(obj, aad) {
+  const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', syncKey(), iv).setAAD(Buffer.from(aad));
+  const data = Buffer.concat([c.update(JSON.stringify(obj), 'utf8'), c.final()]);
+  return JSON.stringify({ v: 1, iv: iv.toString('base64'), tag: c.getAuthTag().toString('base64'), data: data.toString('base64') });
+}
+function unseal(text, aad) {
+  const o = JSON.parse(text), d = crypto.createDecipheriv('aes-256-gcm', syncKey(), Buffer.from(o.iv, 'base64'), { authTagLength: 16 }).setAAD(Buffer.from(aad));
+  d.setAuthTag(Buffer.from(o.tag, 'base64'));
+  return JSON.parse(Buffer.concat([d.update(Buffer.from(o.data, 'base64')), d.final()]).toString('utf8'));
+}
+async function writeShared(file, text) { // jamais de fichier à moitié écrit chez l'autre
+  await fsp.mkdir(path.dirname(file), { recursive: true });
+  const tmp = file + '.tmp'; await fsp.writeFile(tmp, text); await fsp.rename(tmp, file);
+}
+async function syncMachines() {
+  if (!syncOn()) return [];
+  const out = [];
+  for (const n of await fsp.readdir(syncPath('machines')).catch(() => [])) {
+    const id = n.replace(/\.json$/, ''); if (!UUID.test(id) || id === state.sync.id) continue;
+    try {
+      const m = JSON.parse(await fsp.readFile(syncPath('machines', n), 'utf8'));
+      const waiting = (await fsp.readdir(syncPath('envoi', id)).catch(() => [])).filter(x => x.endsWith('.json')).length;
+      out.push({ id, name: String(m.name || 'Ordinateur').slice(0, 40), seen: +m.seen || 0, waiting });
+    } catch {}
+  }
+  return out;
+}
+async function syncSend({ to, prompt, model, effort, folder, files }) {
+  if (!syncOn() || !UUID.test(to || '')) throw new Error('Relie d’abord tes ordinateurs dans Réglages');
+  if (!prompt?.trim()) throw new Error('Message vide');
+  const joined = []; let size = 0;
+  for (const p of (files || []).slice(0, 20)) {
+    const real = canView(p); if (!real) throw new Error('Document introuvable : ' + path.basename(p));
+    size += fs.statSync(real).size; if (size > SYNC_MAX) throw new Error('Documents trop lourds pour l’envoi (15 Mo maximum)');
+    joined.push({ name: path.basename(real), data: (await fsp.readFile(real)).toString('base64') });
+  }
+  const id = crypto.randomUUID();
+  await writeShared(syncPath('envoi', to, id + '.json'), seal({ id, t: Date.now(), from: state.sync.name, prompt, model, effort, folder, files: joined }, to + id));
+}
+// Dossier de travail : le projet du même nom sur cet ordinateur, sinon un dossier à part
+function syncCwd(folder) {
+  const same = folder && [...viewRoots, ...recentFolders].find(d => path.basename(d).toLowerCase() === String(folder).toLowerCase() && fs.existsSync(d));
+  if (same) return same;
+  const d = path.join(HOME, 'Documents', 'Claude Pilot'); fs.mkdirSync(d, { recursive: true }); return d;
+}
+async function syncTick() {
+  if (!syncOn() || syncBusy) return;
+  syncBusy = true;
+  try {
+    if (!fs.existsSync(state.sync.dir)) throw new Error('Le dossier partagé est introuvable. Google Drive est-il ouvert ?');
+    if (Date.now() - syncSeen > 10 * 60e3) { await writeShared(syncPath('machines', state.sync.id + '.json'), JSON.stringify({ name: state.sync.name, seen: Date.now() })); syncSeen = Date.now(); }
+    syncError = '';
+    const box = syncPath('envoi', state.sync.id);
+    for (const n of await fsp.readdir(box).catch(() => [])) {
+      const id = n.replace(/\.json$/, ''), file = path.join(box, n); if (!UUID.test(id)) continue;
+      if ((state.syncDone || []).includes(id)) { await fsp.rm(file, { force: true }).catch(() => {}); continue; }
+      let m;
+      try { m = unseal(await fsp.readFile(file, 'utf8'), state.sync.id + id); }
+      catch { syncError = 'Une demande reçue est illisible : vérifie que le code est le même sur les deux ordinateurs.'; continue; }
+      // noté avant de lancer : une demande ne part jamais deux fois
+      state.syncDone = [...(state.syncDone || []), id].slice(-500); saveState();
+      await fsp.rm(file, { force: true }).catch(() => {});
+      if (m.id !== id || !(Date.now() - m.t < SYNC_AGE)) { log('demande trop ancienne ignorée', id); continue; }
+      const docsKey = 'draft-' + crypto.randomUUID(), dir = docsDir(docsKey), paths = [];
+      if (m.files?.length) fs.mkdirSync(dir, { recursive: true });
+      for (const d of m.files || []) { const p = path.join(dir, uniqueName(dir, safeName(d.name))); fs.writeFileSync(p, Buffer.from(d.data, 'base64')); paths.push(p); }
+      const prompt = m.prompt + (paths.length ? '\n\nDocuments joints (lis-les si c’est utile pour la tâche) :\n' + paths.map(p => '- ' + p).join('\n') : '');
+      try { startRun({ cwd: syncCwd(m.folder), prompt, model: m.model, effort: m.effort, permissionMode: state.permissionMode, name: m.prompt.slice(0, 60), docsKey }); log('demande reçue de', m.from); }
+      catch (e) { syncError = 'Demande reçue mais non lancée : ' + e.message; log('demande non lancée', e.message); }
+    }
+  } catch (e) { syncError = e.message; } finally { syncBusy = false; }
+}
+setInterval(syncTick, 8000);
+
 // ---------- système (Mac / Windows / Linux) ----------
 function run(cmd, args, opts = {}) {
   return new Promise((resolve, reject) => execFile(cmd, args, { timeout: 5 * 60 * 1000, windowsHide: true, ...opts }, (err, stdout) => err ? reject(err) : resolve(String(stdout).trim())));
@@ -887,6 +971,23 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/login' && req.method === 'POST') {
       try { await openTerminal(HOME, ['auth', 'login']); } catch (e) { return send(res, 500, { error: "Impossible d'ouvrir le terminal : " + e.message }); }
       return send(res, 200, { ok: true });
+    }
+    if (p === '/api/sync' && req.method === 'GET') return send(res, 200, { ...state.sync, on: syncOn(), error: syncError, machines: await syncMachines() });
+    if (p === '/api/sync' && req.method === 'POST') {
+      const b = await body(req);
+      const code = String(b.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+      if (b.dir && !(fs.existsSync(b.dir) && fs.statSync(b.dir).isDirectory())) return send(res, 400, { error: 'Dossier introuvable' });
+      if (code && code.length < 16) return send(res, 400, { error: 'Le code doit faire 16 caractères : copie celui de l’autre ordinateur' });
+      state.sync = { id: state.sync?.id || crypto.randomUUID(), dir: b.dir || '', name: String(b.name || os.hostname()).trim().slice(0, 40), code };
+      saveState(); syncSeen = 0; await syncTick();
+      return send(res, 200, { ...state.sync, on: syncOn(), error: syncError, machines: await syncMachines() });
+    }
+    if (p === '/api/sync/code' && req.method === 'POST') { // 16 caractères faciles à recopier (sans 0/O ni 1/I)
+      const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+      return send(res, 200, { code: [...crypto.randomBytes(16)].map(x => abc[x % 32]).join('').replace(/(.{4})(?=.)/g, '$1-') });
+    }
+    if (p === '/api/sync/send' && req.method === 'POST') {
+      try { await syncSend(await body(req)); return send(res, 200, { ok: true }); } catch (e) { return send(res, 400, { error: e.message }); }
     }
     // Où sont ces fichiers ? open = l'utilisateur a cliqué « Voir » : on copie si besoin dans ses Documents
     if (p === '/api/locate' && req.method === 'POST') {

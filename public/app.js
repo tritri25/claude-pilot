@@ -198,6 +198,7 @@ async function loadSessions() {
     for (const id of S.wasRunning) if (!now.has(id)) markDone(id);
     for (const id of now) S.done.delete(id);
     S.wasRunning = now;
+    if (!S.live.get('draft')?.running && S.sessions.some(s => s.running && !S.live.get(s.id)?.running)) attachRuns(); // demande reçue d'un autre ordinateur
     renderSide(); renderQuota();
     if (S.view === 'home') renderHomeData();
     if (S.view === 'session') renderSessionHead();
@@ -252,6 +253,7 @@ const ICONS = {
   x: '<path d="M6 6l12 12M18 6 6 18"/>',
   trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>',
   external: '<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
+  screen: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>',
   mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
   expand: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
   copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a1 1 0 0 1 1-1h10"/>',
@@ -400,6 +402,7 @@ function composerHTML({ withFolder, placeholder, sendLabel }) {
       <label class="cfg-btn" title="Joindre un document">${ic('clip')}<input type="file" multiple hidden id="attachInput"></label>
       <button class="cfg-btn" id="micBtn" title="Parler à Claude (dictée)">${ic('mic')}</button>
       ${withFolder ? folderSelectHTML(S.draftCwd) : ''}
+      ${withFolder ? targetHTML() : ''}
       <span class="quick" id="quickModels">${QUICK.map(([m, e, l]) => `<button class="q-btn" data-quick="${m}|${e}" title="${MODEL_NAMES[m]}, effort ${EFFORTS[e].toLowerCase()}">${l}</button>`).join('')}</span>
       <button class="cfg-btn${c.open ? ' open' : ''}" id="cfgBtn" title="Tous les réglages : modèle, effort, permissions">${ic('tune')}<span id="cfgLabel"></span></button>
       <span class="grow"></span>
@@ -446,7 +449,21 @@ function updateReco() {
     if (warn) wl.innerHTML = `Cette session tourne sur <b>${esc(shortModel(sess.model))}</b> avec ${fmtK(sess.ctx)} tokens de contexte : changer de modèle ici recharge tout. Pour une petite tâche, une nouvelle session coûte moins.`;
   }
 }
+// Envoyer la nouvelle demande vers un autre ordinateur relié (Réglages → Plusieurs ordinateurs)
+const targetHTML = () => S.sync?.machines?.length ? `<label class="sel" id="targetWrap" title="Sur quel ordinateur Claude travaille">${ic('screen')}<select id="targetSel"><option value="">Cet ordinateur</option>${S.sync.machines.map(m => `<option value="${m.id}"${S.composer.target === m.id ? ' selected' : ''}>${esc(m.name)}</option>`).join('')}</select></label>` : '';
+async function loadSync() { try { S.sync = await api('/api/sync'); } catch { S.sync = null; } }
+async function sendAway(text, cwd) {
+  const to = S.composer.target, name = S.sync.machines.find(m => m.id === to)?.name || 'l’autre ordinateur', r = recoFor(text), ta = $('#prompt'), files = S.attach.map(a => a.path);
+  stopDictation();
+  try {
+    await api('/api/sync/send', { to, prompt: S.composer.scope ? text + SCOPE_TEXT : text, model: S.composer.model || r?.model || '', effort: S.composer.effort || r?.effort || '', folder: byId(S.current)?.folder || String(cwd || '').split(/[\\/]/).pop(), files });
+    S.attach = []; renderAttach(); if (ta) { ta.value = ''; autoGrow(ta); }
+    S.composer.target = ''; if ($('#targetSel')) $('#targetSel').value = '';
+    toast(`Envoyé vers ${name} : Claude démarre là-bas dès que le dossier est synchronisé`);
+  } catch (e) { toast(e.message); }
+}
 function bindComposer(root) {
+  const tg = $('#targetSel', root); if (tg) tg.onchange = e => { S.composer.target = e.target.value; };
   const ta = $('#prompt', root);
   ta.addEventListener('input', () => { autoGrow(ta); updateReco(); });
   ta.addEventListener('paste', e => { const f = [...(e.clipboardData?.files || [])]; if (f.length) { e.preventDefault(); uploadFiles(f, { attach: true }); } });
@@ -531,6 +548,7 @@ async function send(forcedPrompt, opt = {}) {
   const prev = S.live.get(key);
   const sess = sid ? byId(sid) : null;
   const cwd = opt.cwd || sess?.cwd || prev?.cwd || S.draftCwd;
+  if (!sid && viewing && S.composer.target && forcedPrompt == null) return sendAway(text, cwd);
   if (!cwd) { toast("Choisis d'abord un dossier"); return; }
   // Claude travaille encore : le message attend son tour (ou part tout de suite avec « Envoyer maintenant »)
   if (prev?.running && !opt.fromQueue) {
@@ -1048,6 +1066,26 @@ function drawQuota(anim) {
 window.addEventListener('resize', () => { clearTimeout(drawQuota.t); drawQuota.t = setTimeout(() => { if (S.view === 'track') drawQuota(false); }, 150); });
 
 // ================== Réglages ==================
+// Carte « Plusieurs ordinateurs »
+async function renderSync(draft) {
+  const el = $('#syncCard'); if (!el) return;
+  if (!draft) { el.innerHTML = '<h2>Plusieurs ordinateurs</h2>'; await loadSync(); if (!S.sync) return; }
+  const y = draft || { ...S.sync, name: S.sync.name || (window.PILOT_OS === 'win' ? 'PC fixe' : 'Mac') }, ms = S.sync?.machines || [];
+  el.innerHTML = `<div class="card-head"><h2>Plusieurs ordinateurs</h2>${S.sync?.on ? '<span class="chip accent">activé</span>' : ''}</div>
+    <p class="note">Dicte ici, Claude travaille sur l’autre ordinateur. Il faut le même dossier Google Drive et le même code des deux côtés, et Claude Pilot ouvert sur l’autre.</p>
+    <div class="sync-form">
+      <label>Nom de cet ordinateur<input id="syName" maxlength="40" value="${esc(y.name)}"></label>
+      <label>Dossier partagé<button class="btn btn-sm" id="syDir" title="${esc(y.dir || '')}">${ic('folder')} ${esc((y.dir || '').split(/[\\/]/).pop() || 'Choisir…')}</button></label>
+      <label>Code secret<input id="syCode" placeholder="Colle le code de l’autre ordinateur" value="${esc((y.code || '').replace(/-/g, '').replace(/(.{4})(?=.)/g, '$1-'))}"></label>
+      <button class="btn btn-sm" id="syGen">Créer un code</button><button class="btn btn-sm btn-primary" id="sySave">Enregistrer</button>
+    </div>
+    ${S.sync?.error ? `<div class="warn-line" style="margin-top:12px">${esc(S.sync.error)}</div>` : ''}
+    ${S.sync?.on ? `<p class="note" style="margin:14px 0 0">${ms.length ? ms.map(m => `<b>${esc(m.name)}</b> · vu ${ago(m.seen)}${m.waiting ? ` · ${m.waiting} demande${m.waiting > 1 ? 's' : ''} en attente` : ''}`).join('<br>') : 'Aucun autre ordinateur pour l’instant : fais le même réglage sur l’autre.'}</p>` : ''}`;
+  const cur = () => ({ ...y, name: $('#syName').value, code: $('#syCode').value });
+  $('#syDir').onclick = async () => { toast('Choisis le dossier dans la fenêtre qui s’ouvre…'); const j = await api('/api/pick-folder', {}).catch(() => ({})); if (j.path) renderSync({ ...cur(), dir: j.path }); };
+  $('#syGen').onclick = async () => { if ($('#syCode').value && !confirm('Remplacer le code actuel ? Il faudra mettre le nouveau sur l’autre ordinateur aussi.')) return; renderSync({ ...cur(), code: (await api('/api/sync/code', {})).code }); };
+  $('#sySave').onclick = async () => { const d = cur(); if (!d.dir || !d.code) return toast('Choisis le dossier et mets un code'); try { S.sync = await api('/api/sync', d); toast('Enregistré'); renderSync({ ...S.sync }); } catch (e) { toast(e.message); } };
+}
 async function renderLibrary() {
   const el = $('#view-library');
   const p = S.state.profile;
@@ -1076,6 +1114,7 @@ async function renderLibrary() {
       <div class="card-head"><h2>Compactage automatique</h2><select id="autoCompactSel">${[[0, 'Désactivé'], [150000, 'À 150k'], [200000, 'À 200k'], [250000, 'À 250k'], [300000, 'À 300k']].map(([v, l]) => `<option value="${v}"${+(S.state.autoCompact ?? 250000) === v ? ' selected' : ''}>${l}</option>`).join('')}</select></div>
       <p class="note">Quand une conversation dépasse ce contexte, Claude range l’essentiel dans un fichier « Essentiel.md » de ses Documents, puis la conversation est compactée. Les messages suivants coûtent beaucoup moins, sans rien perdre d’important.</p>
     </div>
+    <div class="card" id="syncCard"></div>
     <div class="card">
       <div class="card-head"><h2>Bons réflexes</h2></div>
       <ul class="tips">
@@ -1109,6 +1148,7 @@ async function renderLibrary() {
       <p class="note" style="margin:0">Claude Pilot tourne en arrière-plan tant que tu ne l’arrêtes pas. Pour le rouvrir, relance l’app.</p>
     </div>
   </div>`;
+  renderSync();
   $$('#profileSeg button', el).forEach(b => b.onclick = () => setProfile(b.dataset.profile));
   $('#autoCompactSel', el).onchange = e => { S.state.autoCompact = +e.target.value; api('/api/state', { autoCompact: S.state.autoCompact }); toast(+e.target.value ? 'Compactage automatique ' + e.target.selectedOptions[0].text.toLowerCase() : 'Compactage automatique désactivé'); };
   const saveTasks = (list, msg) => { S.state.userTasks = list; api('/api/state', { userTasks: list }).then(() => toast(msg), e => toast(e.message)); renderLibrary(); };
@@ -1619,18 +1659,21 @@ document.addEventListener('keydown', e => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'n') { e.preventDefault(); newSession(); }
 });
 
+async function attachRuns() {
+  try {
+    const { runs } = await api('/api/runs');
+    for (const r of runs) if (r.sessionId && !S.live.get(r.sessionId)?.running && ![...S.live.values()].some(l => l.runId === r.runId)) { const live = { running: true, thinking: true, startedAt: r.startedAt, cwd: r.cwd, items: r.prompt ? [{ role: 'user', text: r.prompt.replace(SCOPE_TEXT, '') }] : [], runId: r.runId, sessionId: r.sessionId }; S.live.set(r.sessionId, live); follow(live, r.sessionId); }
+  } catch {}
+}
 (async function init() {
   hydrateIcons();
   $('.brand').insertAdjacentHTML('afterbegin', PILO);
   try { S.state = { ...S.state, ...(await api('/api/state')) }; } catch {}
   S.composer.scope = S.state.profile !== 'qualite';
-  await loadSessions();
+  await Promise.all([loadSessions(), loadSync()]);
   show('home');
   // reprendre l'affichage des runs encore actifs (ex. après rechargement de la page)
-  try {
-    const { runs } = await api('/api/runs');
-    for (const r of runs) if (r.sessionId) { const live = { running: true, thinking: true, startedAt: r.startedAt, cwd: r.cwd, items: r.prompt ? [{ role: 'user', text: r.prompt.replace(SCOPE_TEXT, '') }] : [], runId: r.runId, sessionId: r.sessionId }; S.live.set(r.sessionId, live); follow(live, r.sessionId); }
-  } catch {}
+  await attachRuns();
   // page rechargée parce que Claude Pilot a redémarré : on revient où tu étais, avec ton texte
   try {
     const back = JSON.parse(sessionStorage.getItem('pilot-back') || 'null'); sessionStorage.removeItem('pilot-back');

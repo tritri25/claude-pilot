@@ -22,3 +22,5 @@ Tableau de bord local pour piloter Claude Code sans gaspiller son quota. Interfa
 Routeur modèle/effort par type de tâche (Réglages), étapes de Claude en direct, file d'attente des messages, Stop (arrêt forcé), dictée vocale, Documents par conversation (Claude y range ses fichiers importants), visionneuse + téléchargement, épingles, renommage, page « Comment ça marche », compactage automatique (Essentiel.md puis /compact au-delà du seuil réglé).
 
 Fichiers cités par Claude : `locateFile` (serveur) les retrouve ou les copie dans les Documents (jamais depuis un dossier caché ou système), `citedHTML` (page) affiche images et vidéos sous la réponse. Défilement : `stick` / `bindScroll`, et `patchMsgs` ne remplace que les blocs modifiés. Windows : `scripts/launch.mjs` lance le serveur en arrière-plan et le relance s'il plante. Journal : `pilot.log` dans le dossier de données.
+
+Plusieurs ordinateurs (Réglages) : `syncTick` / `syncSend` passent par un dossier synchronisé (Google Drive) `Claude Pilot/{machines,envoi}` ; chaque demande est chiffrée (AES-GCM, clé tirée du code commun) et ne s’exécute qu’une fois.
