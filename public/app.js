@@ -290,10 +290,10 @@ function renderSide() {
   if ($('#sideList .rename-input')) return; // ne pas casser un renommage en cours
   const list = S.sessions.filter(matches);
   const pinned = pinnedSessions().filter(matches);
-  const recent = list.filter(s => !s.pinned).slice(0, S.search ? 40 : 10);
+  const others = list.filter(s => !s.pinned), recent = others.slice(0, S.sideMax || 25);
   let h = '';
   if (pinned.length) h += `<div class="side-label">Épinglées</div>${pinned.map(convHTML).join('')}`;
-  h += `<div class="side-label">${S.search ? 'Résultats' : 'Récentes'}</div>${recent.map(convHTML).join('') || '<div class="conv-meta" style="padding:6px 12px">Aucune conversation</div>'}`;
+  h += `<div class="side-label">${S.search ? 'Résultats' : 'Récentes'}</div>${recent.map(convHTML).join('') || '<div class="conv-meta" style="padding:6px 12px">Aucune conversation</div>'}${others.length > recent.length ? `<button class="link-btn" data-more>Afficher plus (${others.length - recent.length})</button>` : ''}`;
   const folders = new Map();
   for (const s of list) { const k = s.scratch ? '__scratch' : s.cwd; if (!folders.has(k)) folders.set(k, { name: s.scratch ? 'Sans dossier' : s.folder, cwd: s.cwd, items: [] }); folders.get(k).items.push(s); }
   h += `<div class="side-label click" data-togglefolders>Par dossier ${ic('chev', S.showFolders ? 'rot' : '')}</div>`;
@@ -350,7 +350,7 @@ function show(view) {
   if (view !== 'session') $('#view-session').innerHTML = '';
   $$('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === view));
   glide($('.nav'), $('.nav-item.active'), 'nav');
-  if (view === 'home') { S.current = null; renderHome(); }
+  if (view === 'home') { S.current = null; detachDraft(); if (!S.attach.length) S.draftDocsKey = null; renderHome(); }
   if (view === 'track') renderTrack();
   if (view === 'library') renderLibrary();
   if (view === 'info') renderInfo();
@@ -373,7 +373,7 @@ async function openSession(id) {
   }
 }
 function newSession(cwd) {
-  stopDictation();
+  stopDictation(); detachDraft();
   S.current = null; S.composer.open = false; S.attach = []; S.draftDocsKey = null;
   S.draftCwd = cwd || S.state.lastCwd || knownFolders()[0]?.cwd || '';
   show('session');
@@ -550,12 +550,19 @@ async function send(forcedPrompt, opt = {}) {
   const cwd = opt.cwd || sess?.cwd || prev?.cwd || S.draftCwd;
   if (!sid && viewing && S.composer.target && forcedPrompt == null) return sendAway(text, cwd);
   if (!cwd) { toast("Choisis d'abord un dossier"); return; }
-  // Claude travaille encore : le message attend son tour (ou part tout de suite avec « Envoyer maintenant »)
+  // Claude travaille encore : la consigne lui est transmise en route ; à défaut (commande /…), elle attend son tour
   if (prev?.running && !opt.fromQueue) {
-    prev.queue = prev.queue || [];
-    prev.queue.push({ text, model: S.composer.model, effort: S.composer.effort, attach: S.attach.splice(0) });
+    const attach = S.attach.splice(0);
     if (ta) { ta.value = ''; autoGrow(ta); stopDictation(); }
-    renderAttach(); renderQueue();
+    renderAttach();
+    // Claude reçoit la consigne en route : il l'ajoute à ce qu'il fait, sans s'arrêter
+    if (!text.startsWith('/') && prev.runId && !prev.stopping) {
+      try { if ((await api(`/api/run/${prev.runId}/say`, { prompt: text + attachText(attach) })).ok) return; } catch {}
+      if (!prev.running) return send(text, { sessionId: prev.sessionId, cwd: prev.cwd, attach, fromQueue: true, model: S.composer.model, effort: S.composer.effort }); // il venait de finir
+    }
+    prev.queue = prev.queue || [];
+    prev.queue.push({ text, model: S.composer.model, effort: S.composer.effort, attach });
+    renderQueue();
     toast('Message en attente : il partira dès que Claude aura fini');
     return;
   }
@@ -565,7 +572,7 @@ async function send(forcedPrompt, opt = {}) {
   const isSlash = text.startsWith('/');
   const att = isSlash ? [] : (opt.attach || (viewing ? S.attach.splice(0) : []));
   let prompt = !isSlash && S.composer.scope ? text + SCOPE_TEXT : text;
-  if (att.length) prompt += '\n\nDocuments joints (lis-les si c’est utile pour la tâche) :\n' + att.map(a => '- ' + a.path).join('\n');
+  prompt += attachText(att);
   const docsKey = sess?.docsKey || (viewing ? currentDocsKey() : undefined);
   renderAttach();
   if (ta && forcedPrompt == null) { ta.value = ''; autoGrow(ta); stopDictation(); }
@@ -584,14 +591,18 @@ async function send(forcedPrompt, opt = {}) {
     live.running = false; live.items.push({ role: 'error', text: e.message }); if (viewing) { renderMsgs(true); renderComposerState(); }
   }
 }
-// File d'attente : messages écrits pendant que Claude travaille
+const attachText = att => att.length ? '\n\nDocuments joints (lis-les si c’est utile pour la tâche) :\n' + att.map(a => '- ' + a.path).join('\n') : '';
+// Une nouvelle session vient d'être lancée et n'a pas encore son numéro : on la détache,
+// sinon le message suivant partirait dedans au lieu d'ouvrir une autre conversation
+function detachDraft() { S.live.delete('draft'); }
+// File d'attente : pour les commandes (/compact…) écrites pendant que Claude travaille
 function renderQueue() {
   const box = $('#queueBox'); if (!box) return;
   const live = S.live.get(S.current || 'draft');
   const q = live?.running ? (live.queue || []) : [];
   box.classList.toggle('hidden', !q.length);
   box.innerHTML = q.map((m, i) => `<div class="queued">${ic('chat')}<span class="q-t">${esc(m.text)}</span>
-    <button class="btn btn-sm btn-primary" data-qnow="${i}" title="Interrompt Claude et lui envoie ce message tout de suite">Envoyer maintenant</button>
+    <button class="btn btn-sm btn-primary" data-qnow="${i}" title="Interrompt Claude et lui envoie ce message tout de suite">Interrompre et envoyer</button>
     <button class="icon-btn" data-qdel="${i}" title="Retirer">${ic('x')}</button></div>`).join('');
 }
 async function sendNow() {
@@ -608,8 +619,10 @@ function follow(live, key, cur = null) {
     const e = JSON.parse(ev.data);
     if (e.k === 'session') {
       live.sessionId = e.sessionId;
-      if (key === 'draft') { S.live.delete('draft'); S.live.set(e.sessionId, live); key = e.sessionId; if (!S.current && S.view === 'session') { S.current = e.sessionId; S.messages.set(e.sessionId, []); } setTimeout(loadSessions, 800); }
-    } else if (e.k === 'thinking') { live.thinking = true; }
+      if (key === 'draft') { const mine = S.live.get('draft') === live; if (mine) S.live.delete('draft'); S.live.set(e.sessionId, live); key = e.sessionId; if (mine && !S.current && S.view === 'session') { S.current = e.sessionId; S.messages.set(e.sessionId, []); } setTimeout(loadSessions, 800); }
+    } else if (e.k === 'user') live.items.push({ role: 'user', text: e.text, id: e.id, wait: true });
+    else if (e.k === 'seen') { const u = live.items.find(m => m.id === e.id); if (u) u.wait = false; }
+    else if (e.k === 'thinking') { live.thinking = true; }
     else if (e.k === 'textStart') { live.thinking = false; cur = { role: 'assistant', text: '', streaming: true }; live.items.push(cur); }
     else if (e.k === 'delta') { live.thinking = false; if (!cur) { cur = { role: 'assistant', text: '', streaming: true }; live.items.push(cur); } cur.text += e.text; }
     else if (e.k === 'text') { if (cur && cur.streaming) { cur.text = e.text; cur.streaming = false; cur = null; } else live.items.push({ role: 'assistant', text: e.text }); live.thinking = true; }
@@ -621,7 +634,16 @@ function follow(live, key, cur = null) {
       else if (e.isError) live.items.push(errItem(e, 'Erreur'));
       live.items.push({ role: 'result', text: `${(e.durationMs / 1000 || 0).toFixed(0)} s` });
     } else if (e.k === 'error') live.items.push(errItem(e));
-    else if (e.k === 'end') { live.running = false; live.thinking = false; es.close(); S.wasRunning.delete(live.sessionId);
+    else if (e.k === 'end') {
+      // consignes que Claude n'a pas eu le temps de lire : renvoyées, ou rendues à la zone de saisie si tu as cliqué Stop
+      const unread = live.items.filter(m => m.wait).map(m => m.text);
+      if (unread.length) {
+        live.items = live.items.filter(m => !m.wait);
+        const ta = $('#prompt');
+        if (!live.stopping) (live.queue = live.queue || []).unshift(...unread.map(text => ({ text, attach: [] })));
+        else if (ta && S.current === live.sessionId) { ta.value = [...unread, ta.value].filter(Boolean).join('\n\n'); autoGrow(ta); }
+      }
+      live.running = false; live.thinking = false; es.close(); S.wasRunning.delete(live.sessionId);
       for (const [k, v] of S.found) if (!v) S.found.delete(k); // un fichier introuvable au début a pu être créé depuis
       if (live.queue?.length && (!live.stopping || live.sendQueueAfterStop)) {
         const q = live.queue.splice(0), last = q[q.length - 1];
@@ -643,7 +665,7 @@ const errItem = (e, dflt) => e.authError
   ? { role: 'error', login: true, text: "Claude n'est plus connecté à ton compte sur cet ordinateur.\nClique sur le bouton, termine la connexion dans ton navigateur, puis renvoie ton message." }
   : { role: 'error', text: e.text || dflt };
 // « Stop » : Claude s'arrête pour de bon (la file d'attente ne part pas).
-// « Envoyer maintenant » (sendNow) : Claude s'arrête puis reçoit aussitôt les messages en attente.
+// « Interrompre et envoyer » (sendNow) : Claude s'arrête puis reçoit aussitôt les messages en attente.
 // Compactage automatique : au-delà du seuil choisi dans Réglages, Claude range l'essentiel
 // dans « Essentiel.md » (Documents de la conversation), puis la conversation est compactée (/compact).
 const AUTO_SAVE = 'Le contexte de cette conversation devient long, elle va être compactée. Avant cela, crée ou mets à jour le fichier « Essentiel.md » dans ton dossier Documents de cette conversation, avec uniquement l’essentiel pour continuer sans rien perdre : objectif, consignes et préférences de l’utilisateur, décisions prises, fichiers importants (chemins), état actuel et ce qui reste à faire. Pas de détails inutiles ni d’historique. Réponds seulement « Essentiel enregistré ».';
@@ -779,7 +801,7 @@ function msgHTML(m) {
     const box = files.length ? `<div class="msg-files">${files.map(f => IMG_RE.test(f)
       ? `<img class="thumb" src="${viewUrl(f)}" alt="" loading="lazy" title="${esc(f.split(/[\\/]/).pop())} : cliquer pour agrandir" data-file="${esc(f)}">`
       : `<button class="file-chip" data-file="${esc(f)}"><span class="doc-ic">${ic('file')}<small>${esc(extOf(f).slice(0, 4).toUpperCase())}</small></span><span>${esc(f.split(/[\\/]/).pop())}</span></button>`).join('')}</div>` : '';
-    return `<div class="msg user">${box}${text.trim() ? `<div class="bubble">${esc(text)}</div>${copyBtn(text)}` : ''}</div>`;
+    return `<div class="msg user">${box}${text.trim() ? `<div class="bubble">${esc(text)}</div>${m.wait ? '<div class="msg-wait">Ajouté : Claude le lit à sa prochaine étape</div>' : copyBtn(text)}` : ''}</div>`;
   }
   if (m.role === 'assistant') return `<div class="msg assistant"><div class="bubble">${m.streaming ? md(m.text) : mdOnce(m)}</div>${m.streaming ? '' : citedHTML(m.text) + copyBtn(m.text)}</div>`;
   if (m.role === 'marker') return `<div class="msg marker"><span>${esc(m.text)}</span></div>`;
@@ -870,7 +892,7 @@ function renderComposerState() {
   const running = !!live?.running;
   const stop = $('#stopBtn');
   if (stop) { stop.classList.toggle('hidden', !running); stop.disabled = !!live?.stopping; stop.innerHTML = live?.stopping ? `<span class="spin dark"></span> Arrêt…` : `${ic('stop')} Stop`; }
-  const sb = $('#sendBtn'); if (sb) { sb.disabled = false; sb.classList.toggle('queue', running); sb.title = running ? 'Claude travaille : ton message attendra qu’il ait fini' : ''; }
+  const sb = $('#sendBtn'); if (sb) { sb.disabled = false; sb.classList.toggle('queue', running); sb.title = running ? 'Claude travaille : ton message s’ajoute à ce qu’il fait, sans l’interrompre' : ''; }
   renderQueue();
   renderSide();
 }
@@ -1630,6 +1652,7 @@ document.addEventListener('click', e => {
   const dr = e.target.closest('[data-docreveal]'); if (dr) { api('/api/docs/reveal', { key: dr.dataset.docreveal, name: dr.dataset.name || '' }).catch(err => toast(err.message)); return; }
   const rn = e.target.closest('[data-rename]'); if (rn) { e.stopPropagation(); const box = rn.closest('[data-open], .s-head'); startRename(rn.dataset.rename, $('.conv-title, .t', box)); return; }
   const st = e.target.closest('.steps-head'); if (st) { const g = st.parentElement; g.classList.toggle('open'); const k = g.dataset.steps; g.classList.contains('open') ? S.openSteps.add(k) : S.openSteps.delete(k); return; }
+  if (e.target.closest('[data-more]')) { S.sideMax = (S.sideMax || 25) + 50; renderSide(); return; }
   const tf = e.target.closest('[data-togglefolders]'); if (tf) { S.showFolders = !S.showFolders; renderSide(); return; }
   const nw = e.target.closest('[data-newin]'); if (nw) { newSession(nw.dataset.newin); return; }
   const op = e.target.closest('[data-open]'); if (op) { openSession(op.dataset.open); return; }

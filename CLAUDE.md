@@ -24,3 +24,5 @@ Routeur modèle/effort par type de tâche (Réglages), étapes de Claude en dire
 Fichiers cités par Claude : `locateFile` (serveur) les retrouve ou les copie dans les Documents (jamais depuis un dossier caché ou système), `citedHTML` (page) affiche images et vidéos sous la réponse. Défilement : `stick` / `bindScroll`, et `patchMsgs` ne remplace que les blocs modifiés. Windows : `scripts/launch.mjs` lance le serveur en arrière-plan et le relance s'il plante. Journal : `pilot.log` dans le dossier de données.
 
 Plusieurs ordinateurs (Réglages) : `syncTick` / `syncSend` passent par un dossier synchronisé (Google Drive) `Claude Pilot/{machines,envoi}` ; chaque demande est chiffrée (AES-GCM, clé tirée du code commun) et ne s’exécute qu’une fois.
+
+Consignes en route : Claude est lancé avec `--input-format stream-json`, l’entrée reste ouverte et `/api/run/<id>/say` y ajoute un message sans interrompre le travail (`run.waiting` = pas encore lus). La file d’attente ne sert plus que pour les commandes `/…`.

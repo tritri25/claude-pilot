@@ -135,7 +135,7 @@ function cleanEnv() {
 }
 
 // ---------- index des sessions ----------
-const SCAN_VERSION = 2; // à incrémenter si la lecture des transcripts change
+const SCAN_VERSION = 3; // à incrémenter si la lecture des transcripts change
 let cache = readJSON(CACHE_FILE, {}); // filePath -> { mtimeMs, size, stats }
 let scan = { running: false, done: 0, total: 0 };
 let desktopById = new Map();
@@ -204,6 +204,9 @@ const RX = {
   effort: /"effort":"([a-z]+)"/,
 };
 
+// Un message avec une image pèse des centaines de ko : on retire l'image avant de lire le texte
+const noImages = line => line.length > 100000 ? line.replace(/"data":"[A-Za-z0-9+/=]{1000,}"/g, '"data":""') : line;
+
 // Lit un transcript ligne par ligne sans tout parser (certains font près d'1 Go).
 async function scanTranscript(file) {
   const s = {
@@ -234,8 +237,8 @@ async function scanTranscript(file) {
       const ts = lastMatch(line, /"timestamp":"([^"]+)"/g); if (ts) { s.lastTs = ts; if (!s.firstTs) s.firstTs = ts; }
       if (line.includes('"isSidechain":true') || line.includes('"tool_result"') || line.includes('"isMeta":true')) continue;
       if (line.includes('"isCompactSummary":true')) { s.compactions++; continue; }
-      if (line.length > 300000) continue;
-      let o; try { o = JSON.parse(line); } catch { continue; }
+      const l = noImages(line); if (l.length > 300000) { s.prompts++; continue; }
+      let o; try { o = JSON.parse(l); } catch { continue; }
       const text = userText(o.message?.content);
       if (!text || eventTag(text)) continue;
       s.prompts++;
@@ -328,12 +331,14 @@ function buildSessions() {
     const c = cache[f.file]?.stats;
     const d = desktopById.get(f.id);
     if (!c && !d) continue;
-    if (c && c.prompts === 0 && !d) continue;
+    if (c && c.prompts === 0 && !c.ctx && !d) continue; // vraiment vide
     seen.add(f.id);
     const s = merge(f.id, f, c, d);
     if (rootOk(s.cwd)) roots.add(s.cwd);
     out.push(s);
   }
+  // tout juste lancée (ou arrêtée avant d'avoir été enregistrée) : visible quand même
+  for (const r of runs.values()) if (r.sessionId && !seen.has(r.sessionId)) { seen.add(r.sessionId); out.push(merge(r.sessionId, null, null, { cwd: r.cwd, title: r.prompt.slice(0, 80), createdAt: r.startedAt, lastActivityAt: r.startedAt })); }
   viewRoots = roots;
   return out.filter(s => state.showArchived || !s.archived).sort((a, b) => b.lastActivity - a.lastActivity);
 }
@@ -376,10 +381,15 @@ async function readMessages(id, limit = 400, before = 0) {
   const rl = readline.createInterface({ input: fs.createReadStream(f.file, { encoding: 'utf8' }), crlfDelay: Infinity });
   for await (const line of rl) {
     if (!line) continue;
-    const t = lineType(line);
-    if (t !== 'user' && t !== 'assistant' && t !== 'system') continue;
+    const added = line.includes('"type":"queued_command"') && line.includes('"type":"attachment"'); // consigne ajoutée pendant un travail
+    const t = added ? 'added' : lineType(line);
+    if (!added && t !== 'user' && t !== 'assistant' && t !== 'system') continue;
     if (line.includes('"isSidechain":true')) continue;
     if (before && Date.parse(/"timestamp":"([^"]+)"/.exec(line)?.[1] || '') >= before) break; // le travail en cours est affiché en direct
+    if (added) {
+      try { const a = JSON.parse(noImages(line)).attachment; const text = a?.type === 'queued_command' && a.commandMode === 'prompt' && userText(a.prompt); if (text && !eventTag(text)) push({ role: 'user', text: text.slice(0, 8000) }); } catch {}
+      continue;
+    }
     if (t === 'system') {
       if (line.includes('"compact_boundary"')) push({ role: 'marker', text: 'Contexte compacté (/compact)' });
       continue;
@@ -387,8 +397,8 @@ async function readMessages(id, limit = 400, before = 0) {
     if (t === 'user') {
       if (line.includes('"tool_result"') || line.includes('"isMeta":true')) continue;
       if (line.includes('"isCompactSummary":true')) { push({ role: 'marker', text: 'Résumé de contexte chargé' }); continue; }
-      if (line.length > 400000) continue;
-      let o; try { o = JSON.parse(line); } catch { continue; }
+      const l = noImages(line); if (l.length > 400000) continue;
+      let o; try { o = JSON.parse(l); } catch { continue; }
       const text = userText(o.message?.content);
       const ev = eventTag(text);
       if (ev) push({ role: 'marker', text: ev });
@@ -628,7 +638,7 @@ const DOC_TYPES = { '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'ima
   '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav' };
 
 const DOCS_PROMPT = d => `Cette conversation est pilotée depuis Claude Pilot et possède un dossier « Documents » : ${d}
-Quand tu produis un document important que l'utilisateur voudra retrouver plus tard (brief, rapport, script, plan, résumé, export, livrable…), enregistre-le directement dans ce dossier avec un nom de fichier clair (ou copies-y la version finale s'il doit aussi exister ailleurs), puis mentionne-le dans ta réponse. Pilot affiche les images et les vidéos directement dans la conversation : pour montrer une capture, une image ou un fichier, enregistre-le dans ce dossier puis cite-le dans ta réponse avec son chemin complet, sous la forme [nom](<chemin complet>). N'y mets pas de fichiers temporaires ou intermédiaires. Les fichiers que l'utilisateur y a déposés sont lisibles quand il te les signale.`;
+Quand tu produis un document important que l'utilisateur voudra retrouver plus tard (brief, rapport, script, plan, résumé, export, livrable…), enregistre-le directement dans ce dossier avec un nom de fichier clair (ou copies-y la version finale s'il doit aussi exister ailleurs), puis mentionne-le dans ta réponse. Pilot affiche les images et les vidéos directement dans la conversation : pour montrer une capture, une image ou un fichier, enregistre-le dans ce dossier puis cite-le dans ta réponse avec son chemin complet, sous la forme [nom](<chemin complet>). N'y mets pas de fichiers temporaires ou intermédiaires. Si l'utilisateur t'envoie un message pendant que tu travailles, c'est un ajout : tiens-en compte et termine aussi tout ce qui était déjà demandé, sauf s'il te dit d'arrêter ou de remplacer. Les fichiers que l'utilisateur y a déposés sont lisibles quand il te les signale.`;
 
 // ---------- lancer Claude Code ----------
 const runs = new Map(); // runId -> { proc, events[], clients:Set, sessionId, ended }
@@ -641,7 +651,7 @@ function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name,
   if (effort && !['low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) throw new Error('Effort invalide');
   if (permissionMode && !['auto', 'default', 'acceptEdits', 'plan', 'bypassPermissions'].includes(permissionMode)) throw new Error('Permissions invalides');
   // --chrome : Claude peut piloter ton vrai Chrome (extension Claude in Chrome), pas un navigateur intégré
-  const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--chrome'];
+  const args = ['-p', '--input-format', 'stream-json', '--replay-user-messages', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--chrome'];
   if (model) args.push('--model', model);
   if (effort) args.push('--effort', effort);
   if (permissionMode) args.push('--permission-mode', permissionMode);
@@ -659,7 +669,7 @@ function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name,
   const [cmd, cmdArgs] = claudeCommand(args);
   // Groupe de processus à part (Mac/Linux) : un arrêt coupe aussi tout ce que Claude a lancé (commandes, Chrome…)
   const proc = spawn(cmd, cmdArgs, { cwd, env: cleanEnv(), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: !IS_WIN });
-  const run = { proc, events: [], clients: new Set(), sessionId: sessionId || null, ended: false, cwd, startedAt: Date.now(), prompt };
+  const run = { proc, events: [], clients: new Set(), sessionId: sessionId || null, ended: false, cwd, startedAt: Date.now(), prompt, waiting: new Set() };
   runs.set(runId, run);
   const emit = ev => {
     run.events.push(ev);
@@ -667,7 +677,17 @@ function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name,
     for (const res of run.clients) res.write(data);
   };
   proc.stdin.on('error', e => log('envoi du message à Claude interrompu', e.message)); // Claude fermé trop tôt : sans ceci, tout le serveur s'arrêtait
-  proc.stdin.end(prompt);
+  const write = (text, uuid) => proc.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content: text }, uuid }) + '\n');
+  write(prompt, crypto.randomUUID());
+  // Consigne ajoutée pendant le travail : Claude la lit à sa prochaine étape, sans rien interrompre
+  run.say = text => {
+    if (run.ended || run.closing || run.stopped || !proc.stdin.writable) return false;
+    const id = crypto.randomUUID();
+    clearTimeout(run.closeTimer); run.waiting.add(id); emit({ k: 'user', id, text }); write(text, id);
+    return true;
+  };
+  // Fini : on ferme l'entrée et Claude s'arrête. S'il reste une consigne non lue, il enchaîne dessus (30 s pour démarrer).
+  const close = () => { run.closing = true; proc.stdin.end(); };
   let gotResult = false, lastRaw = '';
   readline.createInterface({ input: proc.stdout }).on('line', line => {
     let o; try { o = JSON.parse(line); } catch { if (line.trim()) lastRaw = line.trim().slice(0, 600); return; }
@@ -676,6 +696,8 @@ function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name,
       if (key && key.startsWith('draft-') && UUID.test(o.session_id)) { state.docDirs = { ...(state.docDirs || {}), [o.session_id]: key }; saveState(); }
       emit({ k: 'session', sessionId: o.session_id });
     }
+    if (run.closeTimer && /^(stream_event|assistant)$/.test(o.type)) { clearTimeout(run.closeTimer); run.closeTimer = null; }
+    if (o.type === 'user' && run.waiting.delete(o.uuid)) emit({ k: 'seen', id: o.uuid });
     if (o.type === 'stream_event') {
       const e = o.event;
       if (e?.type === 'content_block_delta' && e.delta?.type === 'text_delta') emit({ k: 'delta', text: e.delta.text });
@@ -700,6 +722,7 @@ function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name,
       gotResult = true;
       const interrupted = run.stopped || /^abort/.test(o.terminal_reason || '');
       emit({ k: 'result', interrupted, isError: !!o.is_error && !interrupted, text: o.result, cost: o.total_cost_usd, durationMs: o.duration_ms, turns: o.num_turns, usage: o.usage, authError: !!o.is_error && (o.api_error_status === 401 || /\/login|OAuth token|authentication_error/i.test(o.result || '')) });
+      if (!run.waiting.size || o.is_error) close(); else run.closeTimer = setTimeout(close, 30000);
     }
   });
   let errBuf = '';
@@ -713,7 +736,7 @@ function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name,
       emit({ k: 'error', text: `Claude s'est arrêté avant d'avoir fini (code ${code ?? 'inconnu'}).\n${why || 'Il n’a donné aucune explication.'}\nRenvoie ton message pour reprendre : la conversation est gardée.`, authError: /\/login|OAuth token|authentication_error/i.test(why) });
     }
     if (code && !run.stopped) log('Claude terminé avec le code', code, errBuf.trim().slice(-500));
-    run.ended = true; run.endedAt = Date.now(); clearTimeout(run.killTimer); emit({ k: 'end', code });
+    run.ended = true; run.endedAt = Date.now(); clearTimeout(run.killTimer); clearTimeout(run.closeTimer); emit({ k: 'end', code });
     for (const res of run.clients) res.end();
     run.clients.clear();
     setTimeout(() => runs.delete(runId), 10 * 60 * 1000);
@@ -949,6 +972,10 @@ const server = http.createServer(async (req, res) => {
       const beat = setInterval(() => res.write(': ok\n\n'), 15000);
       run.clients.add(res); res.on('close', () => { clearInterval(beat); run.clients.delete(res); });
       return;
+    }
+    if ((m = p.match(/^\/api\/run\/([0-9a-f-]{36})\/say$/)) && req.method === 'POST') {
+      const { prompt } = await body(req);
+      return send(res, 200, { ok: !!prompt?.trim() && !!runs.get(m[1])?.say(prompt) });
     }
     if ((m = p.match(/^\/api\/run\/([0-9a-f-]{36})\/stop$/)) && req.method === 'POST') {
       stopRunProcess(runs.get(m[1]));
