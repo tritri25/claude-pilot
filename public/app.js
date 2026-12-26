@@ -556,7 +556,8 @@ async function send(forcedPrompt, opt = {}) {
     if (ta) { ta.value = ''; autoGrow(ta); stopDictation(); }
     renderAttach();
     // Claude reçoit la consigne en route : il l'ajoute à ce qu'il fait, sans s'arrêter
-    if (!text.startsWith('/') && prev.runId && !prev.stopping) {
+    for (let i = 0; !prev.runId && prev.running && i < 50; i++) await new Promise(r => setTimeout(r, 100)); // Claude démarre tout juste
+    if ((!text.startsWith('/') || prev.bg) && prev.runId && !prev.stopping) {
       try { if ((await api(`/api/run/${prev.runId}/say`, { prompt: text + attachText(attach) })).ok) return; } catch {}
       if (!prev.running) return send(text, { sessionId: prev.sessionId, cwd: prev.cwd, attach, fromQueue: true, model: S.composer.model, effort: S.composer.effort }); // il venait de finir
     }
@@ -602,14 +603,7 @@ function renderQueue() {
   const q = live?.running ? (live.queue || []) : [];
   box.classList.toggle('hidden', !q.length);
   box.innerHTML = q.map((m, i) => `<div class="queued">${ic('chat')}<span class="q-t">${esc(m.text)}</span>
-    <button class="btn btn-sm btn-primary" data-qnow="${i}" title="Interrompt Claude et lui envoie ce message tout de suite">Interrompre et envoyer</button>
     <button class="icon-btn" data-qdel="${i}" title="Retirer">${ic('x')}</button></div>`).join('');
-}
-async function sendNow() {
-  const live = S.live.get(S.current || 'draft');
-  if (!live?.running) return;
-  toast('Claude s’arrête et prend ton message…');
-  await stopRun({ thenSendQueue: true }); // à la fin du travail en cours, la file part aussitôt
 }
 function follow(live, key, cur = null) {
   const es = new EventSource(`/api/run/${live.runId}/events?t=${T}&from=${live.seen || 0}`);
@@ -620,7 +614,12 @@ function follow(live, key, cur = null) {
     if (e.k === 'session') {
       live.sessionId = e.sessionId;
       if (key === 'draft') { const mine = S.live.get('draft') === live; if (mine) S.live.delete('draft'); S.live.set(e.sessionId, live); key = e.sessionId; if (mine && !S.current && S.view === 'session') { S.current = e.sessionId; S.messages.set(e.sessionId, []); } setTimeout(loadSessions, 800); }
-    } else if (e.k === 'user') live.items.push({ role: 'user', text: e.text, id: e.id, wait: true });
+    } else if (e.k === 'user') { live.items.push({ role: 'user', text: e.text, id: e.id, wait: true }); live.bg = null; live.thinking = true; }
+    else if (e.k === 'background') { // Claude a répondu, mais un travail continue derrière : on peut lui parler sans rien couper
+      live.bg = e.tasks.length ? e.tasks : null; live.thinking = true;
+      if (live.bg) for (const m of (live.queue || []).splice(0)) api(`/api/run/${live.runId}/say`, { prompt: m.text + attachText(m.attach) }).then(j => { if (!j.ok) throw 0; }).catch(() => { (live.queue = live.queue || []).push(m); renderQueue(); });
+      renderQueue();
+    }
     else if (e.k === 'seen') { const u = live.items.find(m => m.id === e.id); if (u) u.wait = false; }
     else if (e.k === 'thinking') { live.thinking = true; }
     else if (e.k === 'textStart') { live.thinking = false; cur = { role: 'assistant', text: '', streaming: true }; live.items.push(cur); }
@@ -645,7 +644,7 @@ function follow(live, key, cur = null) {
       }
       live.running = false; live.thinking = false; es.close(); S.wasRunning.delete(live.sessionId);
       for (const [k, v] of S.found) if (!v) S.found.delete(k); // un fichier introuvable au début a pu être créé depuis
-      if (live.queue?.length && (!live.stopping || live.sendQueueAfterStop)) {
+      if (live.queue?.length && !live.stopping) {
         const q = live.queue.splice(0), last = q[q.length - 1];
         setTimeout(() => send(q.map(m => m.text).join('\n\n'), { sessionId: live.sessionId, cwd: live.cwd, model: last.model, effort: last.effort, attach: q.flatMap(m => m.attach || []), fromQueue: true }), 300);
       } else markDone(live.sessionId);
@@ -665,7 +664,6 @@ const errItem = (e, dflt) => e.authError
   ? { role: 'error', login: true, text: "Claude n'est plus connecté à ton compte sur cet ordinateur.\nClique sur le bouton, termine la connexion dans ton navigateur, puis renvoie ton message." }
   : { role: 'error', text: e.text || dflt };
 // « Stop » : Claude s'arrête pour de bon (la file d'attente ne part pas).
-// « Interrompre et envoyer » (sendNow) : Claude s'arrête puis reçoit aussitôt les messages en attente.
 // Compactage automatique : au-delà du seuil choisi dans Réglages, Claude range l'essentiel
 // dans « Essentiel.md » (Documents de la conversation), puis la conversation est compactée (/compact).
 const AUTO_SAVE = 'Le contexte de cette conversation devient long, elle va être compactée. Avant cela, crée ou mets à jour le fichier « Essentiel.md » dans ton dossier Documents de cette conversation, avec uniquement l’essentiel pour continuer sans rien perdre : objectif, consignes et préférences de l’utilisateur, décisions prises, fichiers importants (chemins), état actuel et ce qui reste à faire. Pas de détails inutiles ni d’historique. Réponds seulement « Essentiel enregistré ».';
@@ -679,11 +677,11 @@ function autoCompact(live) {
   toast(next === 'save' ? `Contexte à ${fmtK(s.ctx)} : Claude range l’essentiel puis compacte` : 'Compactage de la conversation…');
   send(next === 'save' ? AUTO_SAVE : AUTO_COMPACT, { sessionId: live.sessionId, cwd: live.cwd, fromQueue: true, auto: next });
 }
-async function stopRun({ thenSendQueue = false } = {}) {
+async function stopRun() {
   const live = S.live.get(S.current || 'draft');
   if (!live?.running) return;
-  live.stopping = true; live.sendQueueAfterStop = thenSendQueue;
-  if (!thenSendQueue && live.queue?.length) {
+  live.stopping = true;
+  if (live.queue?.length) {
     // on rend les messages en attente à la zone de saisie : rien n'est perdu, rien ne part tout seul
     const back = live.queue.splice(0);
     const ta = $('#prompt');
@@ -691,7 +689,7 @@ async function stopRun({ thenSendQueue = false } = {}) {
     S.attach.push(...back.flatMap(m => m.attach || []));
     renderAttach?.();
     toast('Claude s’arrête. Tes messages en attente sont revenus dans la zone de saisie.');
-  } else if (!thenSendQueue) toast('Claude s’arrête…');
+  } else toast('Claude s’arrête…');
   renderComposerState();
   if (live.runId) { try { await api(`/api/run/${live.runId}/stop`, {}); } catch (e) { toast(e.message); } }
 }
@@ -869,7 +867,7 @@ function renderMsgs(forceBottom) {
     } else add(msgHTML(items[i++]));
   }
   const last = items[items.length - 1];
-  if (live?.running && (live.thinking || last.role !== 'tool') && !(last.role === 'assistant' && last.streaming)) add(`<div class="msg working">${PILO.replace('class="pilo"', 'class="pilo bob"')}Claude réfléchit…</div>`);
+  if (live?.running && (live.thinking || last.role !== 'tool') && !(last.role === 'assistant' && last.streaming)) add(`<div class="msg working">${PILO.replace('class="pilo"', 'class="pilo bob"')}${live.bg ? 'En arrière-plan : ' + esc(live.bg.join(', ')) + '. Tu peux continuer à lui écrire.' : 'Claude réfléchit…'}</div>`);
   patchMsgs(box, h);
   if (stick) box.scrollTop = box.scrollHeight;
   bindScroll.upd?.();
@@ -1636,7 +1634,6 @@ document.addEventListener('click', e => {
   if (!e.target.closest('.ctx-wrap')) $('#ctxPop')?.classList.add('hidden');
   if (e.target.closest('.rename-input')) return;
   const qk = e.target.closest('[data-quick]'); if (qk) { setQuick(qk.dataset.quick); return; }
-  const qn = e.target.closest('[data-qnow]'); if (qn) { sendNow(); return; }
   const qd = e.target.closest('[data-qdel]'); if (qd) { const l = S.live.get(S.current || 'draft'); l?.queue?.splice(+qd.dataset.qdel, 1); renderQueue(); return; }
   const pl = e.target.closest('[data-plan]'); if (pl) { openViewer('', { text: S.planTexts[+pl.dataset.plan] || '', name: 'Plan de Claude', sub: 'Proposé en mode plan' }); return; }
   const vw = e.target.closest('[data-file]'); if (vw) { e.preventDefault(); openViewer(vw.dataset.file); return; }

@@ -669,7 +669,7 @@ function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name,
   const [cmd, cmdArgs] = claudeCommand(args);
   // Groupe de processus à part (Mac/Linux) : un arrêt coupe aussi tout ce que Claude a lancé (commandes, Chrome…)
   const proc = spawn(cmd, cmdArgs, { cwd, env: cleanEnv(), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: !IS_WIN });
-  const run = { proc, events: [], clients: new Set(), sessionId: sessionId || null, ended: false, cwd, startedAt: Date.now(), prompt, waiting: new Set() };
+  const run = { proc, events: [], clients: new Set(), sessionId: sessionId || null, ended: false, cwd, startedAt: Date.now(), prompt, waiting: new Set(), bg: [], idle: false };
   runs.set(runId, run);
   const emit = ev => {
     run.events.push(ev);
@@ -686,8 +686,16 @@ function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name,
     clearTimeout(run.closeTimer); run.waiting.add(id); emit({ k: 'user', id, text }); write(text, id);
     return true;
   };
-  // Fini : on ferme l'entrée et Claude s'arrête. S'il reste une consigne non lue, il enchaîne dessus (30 s pour démarrer).
+  // Réponse terminée : on ferme l'entrée et Claude s'arrête. Mais tant qu'un travail tourne en arrière-plan, l'entrée reste
+  // ouverte : la fermer le couperait, et les messages suivants ne passeraient plus. Avec `grace`, on laisse 30 s à Claude pour enchaîner.
   const close = () => { run.closing = true; proc.stdin.end(); };
+  const settle = grace => {
+    clearTimeout(run.closeTimer); run.closeTimer = null;
+    if (!run.idle || run.closing) return;
+    if (run.bg.length && !run.stopped) emit({ k: 'background', tasks: run.bg });
+    else if (grace) run.closeTimer = setTimeout(close, 30000);
+    else close();
+  };
   let gotResult = false, lastRaw = '';
   readline.createInterface({ input: proc.stdout }).on('line', line => {
     let o; try { o = JSON.parse(line); } catch { if (line.trim()) lastRaw = line.trim().slice(0, 600); return; }
@@ -696,6 +704,8 @@ function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name,
       if (key && key.startsWith('draft-') && UUID.test(o.session_id)) { state.docDirs = { ...(state.docDirs || {}), [o.session_id]: key }; saveState(); }
       emit({ k: 'session', sessionId: o.session_id });
     }
+    if (o.type === 'system' && o.subtype === 'init' && run.idle) { run.idle = false; settle(); emit({ k: 'background', tasks: [] }); } // Claude reprend la main
+    if (o.type === 'system' && o.subtype === 'background_tasks_changed') { run.bg = (o.tasks || []).map(t => String(t.description || 'tâche').slice(0, 120)); settle(true); }
     if (run.closeTimer && /^(stream_event|assistant)$/.test(o.type)) { clearTimeout(run.closeTimer); run.closeTimer = null; }
     if (o.type === 'user' && run.waiting.delete(o.uuid)) emit({ k: 'seen', id: o.uuid });
     if (o.type === 'stream_event') {
@@ -722,7 +732,7 @@ function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name,
       gotResult = true;
       const interrupted = run.stopped || /^abort/.test(o.terminal_reason || '');
       emit({ k: 'result', interrupted, isError: !!o.is_error && !interrupted, text: o.result, cost: o.total_cost_usd, durationMs: o.duration_ms, turns: o.num_turns, usage: o.usage, authError: !!o.is_error && (o.api_error_status === 401 || /\/login|OAuth token|authentication_error/i.test(o.result || '')) });
-      if (!run.waiting.size || o.is_error) close(); else run.closeTimer = setTimeout(close, 30000);
+      run.idle = true; settle(run.waiting.size && !o.is_error);
     }
   });
   let errBuf = '';

@@ -25,4 +25,4 @@ Fichiers cités par Claude : `locateFile` (serveur) les retrouve ou les copie da
 
 Plusieurs ordinateurs (Réglages) : `syncTick` / `syncSend` passent par un dossier synchronisé (Google Drive) `Claude Pilot/{machines,envoi}` ; chaque demande est chiffrée (AES-GCM, clé tirée du code commun) et ne s’exécute qu’une fois.
 
-Consignes en route : Claude est lancé avec `--input-format stream-json`, l’entrée reste ouverte et `/api/run/<id>/say` y ajoute un message sans interrompre le travail (`run.waiting` = pas encore lus). La file d’attente ne sert plus que pour les commandes `/…`.
+Consignes en route : Claude est lancé avec `--input-format stream-json`, l’entrée reste ouverte et `/api/run/<id>/say` y ajoute un message sans interrompre le travail (`run.waiting` = pas encore lus). La file d’attente ne sert plus que pour les commandes `/…`. Tant qu’un travail tourne en arrière-plan (`run.bg`, événement `background_tasks_changed`), l’entrée n’est pas fermée après la réponse (`settle`) : la fermer coupait ce travail et bloquait les messages suivants. Aucun bouton n’interrompt Claude, à part Stop.
