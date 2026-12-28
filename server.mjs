@@ -906,6 +906,28 @@ async function body(req) {
   return b ? JSON.parse(b) : {};
 }
 
+// ---------- Dictée précise (Whisper, sur l'ordinateur) ----------
+// Il faut le programme whisper-cli et un modèle ggml dans <données>/voix ; sinon la page garde la dictée du navigateur.
+const VOICE_WORDS = 'Consigne dictée à Claude Code dans Claude Pilot : Opus, Sonnet, Haiku, dashboard, GitHub, sous-agent, ClickFunnels, ActiveCampaign.';
+function whisper() {
+  const dir = path.join(DATA, 'voix'), exe = IS_WIN ? 'whisper-cli.exe' : 'whisper-cli';
+  const bin = [dir, '/opt/homebrew/bin', '/usr/local/bin'].map(d => path.join(d, exe)).find(f => fs.existsSync(f));
+  let model; try { model = fs.readdirSync(dir).find(f => /^ggml-.*\.bin$/.test(f)); } catch {}
+  return bin && model ? { bin, model: path.join(dir, model) } : null;
+}
+async function transcribe(req) {
+  const w = whisper(); if (!w) throw new Error('Dictée précise non installée');
+  const parts = []; let n = 0;
+  for await (const c of req) { n += c.length; if (n > 80e6) throw new Error('Dictée trop longue'); parts.push(c); }
+  const f = path.join(os.tmpdir(), `pilot-voix-${crypto.randomUUID()}.wav`);
+  fs.writeFileSync(f, Buffer.concat(parts), { mode: 0o600 });
+  try {
+    const out = await new Promise((ok, ko) => execFile(w.bin, ['-m', w.model, '-l', 'fr', '-nt', '-np', '-sns', '--prompt', VOICE_WORDS, '-f', f], { timeout: 180000, windowsHide: true, maxBuffer: 1e7 }, (e, so) => e ? ko(e) : ok(so)));
+    // Whisper invente parfois un générique de sous-titres sur un silence
+    return out.replace(/sous-titr[^\n]*(amara\.org|radio-canada|st' ?501)[^\n]*/gi, '').replace(/\s+/g, ' ').replace(/^[\s.…]+$/, '').trim();
+  } finally { fs.rm(f, { force: true }, () => {}); }
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const host = (req.headers.host || '').split(':')[0];
@@ -966,6 +988,10 @@ const server = http.createServer(async (req, res) => {
       const t = String(title || '').replace(/\s+/g, ' ').trim().slice(0, 140);
       if (t) state.titles[id] = t; else delete state.titles[id];
       saveState(); return send(res, 200, { ok: true });
+    }
+    if (p === '/api/dictation') {
+      if (req.method !== 'POST') return send(res, 200, { precise: !!whisper() });
+      try { return send(res, 200, { text: await transcribe(req) }); } catch (e) { log('dictée précise impossible', e.message); return send(res, 500, { error: 'Dictée précise impossible' }); }
     }
     if (p === '/api/run' && req.method === 'POST') {
       const b = await body(req);

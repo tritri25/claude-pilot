@@ -340,7 +340,12 @@ function glide(box, target, key) {
 
 // ================== Navigation ==================
 // La dictée s'arrête quand tu changes de conversation ou de page
-function stopDictation() { if (dict) { dict.userStop = true; dict.rec.onresult = null; try { dict.rec.abort(); } catch {} } }
+function stopDictation() {
+  const d = dict; if (!d) return;
+  d.userStop = d.away = true; dict = null; $('#micBtn')?.classList.remove('rec', 'busy');
+  if (d.rec) { d.rec.onresult = null; try { d.rec.abort(); } catch {} }
+  if (!d.done) closeMic(d);
+}
 function show(view) {
   if (view !== 'session' && view !== S.view) stopDictation();
   S.view = view;
@@ -476,7 +481,7 @@ function bindComposer(root) {
   $('#scopeChk', root).onchange = e => { S.composer.scope = e.target.checked; };
   $('#sendBtn', root).onclick = () => send();
   $('#micBtn', root).onclick = () => toggleDictation();
-  if (dict) $('#micBtn', root).classList.add('rec'); // la dictée continue quand l'écran se redessine
+  if (dict) $('#micBtn', root).classList.add(dict.done ? 'busy' : 'rec'); // la dictée continue quand l'écran se redessine
   $('#attachInput', root).onchange = e => { const f = [...e.target.files]; e.target.value = ''; uploadFiles(f, { attach: true }); };
   renderAttach();
   $('#stopBtn', root).onclick = stopRun;
@@ -498,22 +503,71 @@ function bindFolderSelect(root) {
 // - elle reste allumée jusqu'à ce que tu recliques sur le micro (Chrome la coupe après un silence : on la relance) ;
 // - elle s'arrête toute seule à l'envoi d'un message (et au changement de conversation) ;
 // - si le texte change sans elle (envoi, message en attente remis, frappe), elle repart de ce texte sans le doubler.
-let dict = null;
-function toggleDictation() {
-  if (!(window.SpeechRecognition || window.webkitSpeechRecognition)) { toast('La dictée n’est pas disponible dans ce navigateur : utilise Chrome, Edge ou Safari'); return; }
-  if (dict) { dict.userStop = true; try { dict.rec.abort(); } catch {} return; }
-  dict = { userStop: false, quick: 0 };
-  startRec(dict);
+// Dictée précise (Whisper, si installé) : le texte du navigateur sert de brouillon pendant que tu parles,
+// puis il est remplacé par la version de Whisper quand tu recliques sur le micro ou que tu envoies.
+let dict = null, precise = null;
+async function toggleDictation() {
+  if (dict) { finishDictation(); return; }
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const v = $('#prompt')?.value || '', d = dict = { userStop: false, quick: 0, from: v, last: v };
+  $('#micBtn')?.classList.add('rec');
+  if (SR) startRec(d);
+  if (precise == null) precise = await api('/api/dictation').then(j => j.precise, () => null);
+  if (precise && dict === d && !d.done) try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, noiseSuppression: true, autoGainControl: true } });
+    d.mr = new MediaRecorder(stream); d.chunks = []; d.mr.ondataavailable = e => d.chunks.push(e.data);
+    if (dict !== d || d.done) closeMic(d); else d.mr.start();
+  } catch { d.mr = null; }
+  if (!SR && !d.mr && dict === d) { stopDictation(); toast('La dictée n’est pas disponible dans ce navigateur : utilise Chrome, Edge ou Safari'); }
+}
+function closeMic(d) { if (!d.mr) return; try { if (d.mr.state !== 'inactive') d.mr.stop(); } catch {} d.mr.stream.getTracks().forEach(t => t.stop()); }
+// Fin de la dictée : renvoie le texte complet de la zone de saisie
+function finishDictation() {
+  const d = dict; if (!d || d.done) return d?.done;
+  d.userStop = true;
+  if (d.rec) { d.rec.onresult = null; try { d.rec.abort(); } catch {} }
+  const draft = $('#prompt')?.value || '';
+  const edited = d.edited || (d.last !== undefined && draft !== d.last); // tu as corrigé à la main : on n'y touche pas
+  if (d.mr?.state !== 'recording' || edited) { closeMic(d); dict = null; $('#micBtn')?.classList.remove('rec'); return Promise.resolve(draft); }
+  $('#micBtn')?.classList.replace('rec', 'busy');
+  return d.done = (async () => {
+    let text = draft;
+    try {
+      const stopped = new Promise(r => { d.mr.onstop = r; }); closeMic(d); await stopped;
+      const wav = await toWav(new Blob(d.chunks, { type: d.mr.mimeType }));
+      const j = wav && await fetch('/api/dictation', { method: 'POST', headers: { 'x-pilot-token': T, 'content-type': 'audio/wav' }, body: wav }).then(r => r.json());
+      const said = draft.slice(d.from.length).trim();
+      if (j?.error) toast('Dictée précise indisponible : le texte du navigateur est gardé');
+      else if (j?.text && j.text.length >= said.length / 2) text = (d.from.trim() ? d.from.replace(/\s*$/, ' ') : '') + j.text; // bien plus court : il manque un bout, on garde le brouillon
+    } catch {}
+    const ta = $('#prompt');
+    if (!d.away && ta) { if (ta.value === draft) { ta.value = text; autoGrow(ta); updateReco(); } else text = ta.value; }
+    if (dict === d) { dict = null; $('#micBtn')?.classList.remove('busy'); }
+    return text;
+  })();
+}
+// Son du micro → WAV 16 kHz, le format attendu par Whisper (rien si c'est du silence)
+async function toWav(blob) {
+  const pcm = (await new OfflineAudioContext(1, 1, 16000).decodeAudioData(await blob.arrayBuffer())).getChannelData(0);
+  let peak = 0; for (const v of pcm) if (Math.abs(v) > peak) peak = Math.abs(v);
+  if (peak < 0.01) return null;
+  const b = new DataView(new ArrayBuffer(44 + pcm.length * 2)), str = (o, s) => [...s].forEach((c, i) => b.setUint8(o + i, c.charCodeAt(0)));
+  str(0, 'RIFF'); b.setUint32(4, 36 + pcm.length * 2, true); str(8, 'WAVEfmt '); b.setUint32(16, 16, true); b.setUint16(20, 1, true); b.setUint16(22, 1, true);
+  b.setUint32(24, 16000, true); b.setUint32(28, 32000, true); b.setUint16(32, 2, true); b.setUint16(34, 16, true); str(36, 'data'); b.setUint32(40, pcm.length * 2, true);
+  pcm.forEach((v, i) => b.setInt16(44 + i * 2, Math.max(-1, Math.min(1, v)) * 32767, true));
+  return b.buffer;
 }
 function startRec(d) {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   const ta = $('#prompt');
+  if (d.last !== undefined && ta && ta.value !== d.last) d.edited = true;
   Object.assign(d, { base: ta?.value.trim() ? ta.value.replace(/\s*$/, ' ') : (ta?.value || ''), said: '', skip: 0, n: 0, last: ta?.value ?? '', started: Date.now() });
   const rec = d.rec = new SR(); rec.lang = 'fr-FR'; rec.continuous = true; rec.interimResults = true;
   rec.onresult = e => {
     if (dict !== d || d.rec !== rec) return;
     const t = $('#prompt'); if (!t) return;
     if (t.value !== d.last) { // le texte a changé sans la dictée
+      d.edited = true;
       if (d.said && t.value.endsWith(d.said)) d.base = t.value.slice(0, -d.said.length);
       else { d.base = t.value.trim() ? t.value.replace(/\s*$/, ' ') : ''; d.skip = d.n; }
     }
@@ -526,9 +580,10 @@ function startRec(d) {
     if (['not-allowed', 'service-not-allowed', 'audio-capture'].includes(e.error)) { d.fatal = true; toast(e.error === 'audio-capture' ? 'Aucun micro trouvé' : 'Autorise le micro pour Claude Pilot dans ton navigateur'); }
   };
   rec.onend = () => {
-    if (dict !== d) return;
+    if (dict !== d || d.done) return;
     d.quick = Date.now() - d.started < 2000 ? d.quick + 1 : 0;
     if (!d.userStop && !d.fatal && d.quick < 4) { try { startRec(d); return; } catch {} }
+    if (d.mr?.state === 'recording') return; // Whisper continue d'écouter
     if (!d.userStop && !d.fatal) toast('La dictée s’est arrêtée : reclique sur le micro');
     dict = null; $('#micBtn')?.classList.remove('rec');
   };
@@ -539,6 +594,17 @@ function autoGrow(ta) { ta.style.height = 'auto'; ta.style.height = Math.min(ta.
 // ================== Envoi / exécution ==================
 // opt : sessionId (envoyer dans une autre conversation que celle affichée), cwd, model, effort, attach, fromQueue
 async function send(forcedPrompt, opt = {}) {
+  // Dictée précise en cours : on attend son texte (2 à 3 s). Si tu changes de conversation entre-temps, il part quand même dans la bonne.
+  if (dict?.mr && forcedPrompt == null) {
+    const d = dict; if (d.sending) return; d.sending = true;
+    const id = S.current, cwd = (id && byId(id)?.cwd) || S.draftCwd, attach = S.attach.slice(), { model, effort } = S.composer;
+    const t = (await finishDictation())?.trim();
+    if (d.away) {
+      if (!t) return;
+      const r = recoFor(t); S.attach = S.attach.filter(a => !attach.includes(a));
+      return send(t, { sessionId: id, cwd, attach, model: model || r?.model, effort: effort || r?.effort });
+    }
+  }
   const sid = 'sessionId' in opt ? opt.sessionId : S.current;
   const viewing = sid === S.current;
   const ta = viewing ? $('#prompt') : null;
@@ -552,7 +618,7 @@ async function send(forcedPrompt, opt = {}) {
   if (!cwd) { toast("Choisis d'abord un dossier"); return; }
   // Claude travaille encore : la consigne lui est transmise en route ; à défaut (commande /…), elle attend son tour
   if (prev?.running && !opt.fromQueue) {
-    const attach = S.attach.splice(0);
+    const attach = opt.attach || S.attach.splice(0);
     if (ta) { ta.value = ''; autoGrow(ta); stopDictation(); }
     renderAttach();
     // Claude reçoit la consigne en route : il l'ajoute à ce qu'il fait, sans s'arrêter

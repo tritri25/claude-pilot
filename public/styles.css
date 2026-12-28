@@ -401,6 +401,8 @@ a.group-t:hover { color: var(--accent-dark); }
 .conv.is-done .st-ic { background: #22C55E; color: #fff; border-radius: 50%; }
 .conv.is-done .st-ic .ic { width: 11px; height: 11px; stroke-width: 3; }
 .spin.st { width: 12px; height: 12px; border-color: #FED7AA; border-top-color: #F97316; }
+.cfg-btn.busy { color: var(--accent); cursor: wait; }
+.cfg-btn.busy::after { content: 'Transcription…'; font-size: 13px; }
 .cfg-btn.rec { border-color: #EF4444; color: #fff; background: #EF4444; animation: recpulse 1.2s infinite; }
 @keyframes recpulse { 50% { box-shadow: 0 0 0 6px rgba(239, 68, 68, .18); } }
 /* Visionneuse en plein écran */
