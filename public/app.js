@@ -407,10 +407,10 @@ function composerHTML({ withFolder, placeholder, sendLabel }) {
   return `<div class="composer" id="composer">
     <div class="queue-box hidden" id="queueBox"></div>
     <div class="attach-row hidden" id="attachRow"></div>
-    <textarea id="prompt" placeholder="${esc(placeholder)}"></textarea>
+    <div class="voice"><textarea id="prompt" placeholder="${esc(placeholder)}"></textarea><div class="voice-text" aria-hidden="true"></div></div>
     <div class="bar">
       <label class="cfg-btn" title="Joindre un document">${ic('clip')}<input type="file" multiple hidden id="attachInput"></label>
-      <button class="cfg-btn" id="micBtn" title="Parler à Claude (dictée)">${ic('mic')}</button>
+      <button class="cfg-btn" id="micBtn" title="Parler à Claude (dictée)">${ic('mic')}<span class="wave">${'<i></i>'.repeat(7)}</span></button>
       ${withFolder ? folderSelectHTML(S.draftCwd) : ''}
       ${withFolder ? targetHTML() : ''}
       <span class="quick" id="quickModels">${QUICK.map(([m, e, l]) => `<button class="q-btn" data-quick="${m}|${e}" title="${MODEL_NAMES[m]}, effort ${EFFORTS[e].toLowerCase()}">${l}</button>`).join('')}</span>
@@ -521,9 +521,23 @@ async function toggleDictation() {
   if (precise && dict === d && !d.done) try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, noiseSuppression: true, autoGainControl: true } });
     d.mr = new MediaRecorder(stream); d.chunks = []; d.mr.ondataavailable = e => d.chunks.push(e.data);
-    if (dict !== d || d.done) closeMic(d); else d.mr.start();
+    if (dict !== d || d.done) closeMic(d); else { d.mr.start(); wave(d, stream); }
   } catch { d.mr = null; }
   if (!SR && !d.mr && dict === d) { stopDictation(); toast('La dictée n’est pas disponible dans ce navigateur : utilise Chrome, Edge ou Safari'); }
+}
+const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches; // réglage « réduire les animations » de l'ordinateur
+// Les barres du bouton micro suivent ta voix (sans Whisper : simple ondulation, voir .wave)
+function wave(d, stream) {
+  if (calm()) return;
+  const ctx = new AudioContext(), an = ctx.createAnalyser(), f = new Uint8Array(128);
+  an.fftSize = 256; an.smoothingTimeConstant = .7; ctx.createMediaStreamSource(stream).connect(an);
+  (function draw() {
+    if (dict !== d || d.done) { ctx.close(); $('#micBtn .wave')?.classList.remove('live'); return; }
+    an.getByteFrequencyData(f);
+    const w = $('#micBtn .wave'); w?.classList.add('live');
+    if (w) [...w.children].forEach((b, i) => { const k = 1 + Math.abs(i - 3) * 3; b.style.transform = `scaleY(${Math.max(.18, Math.min(1, (f[k] + f[k + 1] + f[k + 2]) / 560))})`; });
+    requestAnimationFrame(draw);
+  })();
 }
 function closeMic(d) { if (!d.mr) return; try { if (d.mr.state !== 'inactive') d.mr.stop(); } catch {} d.mr.stream.getTracks().forEach(t => t.stop()); }
 // Fin de la dictée : renvoie le texte complet de la zone de saisie
@@ -546,7 +560,7 @@ function finishDictation() {
       else if (j?.text && j.text.length >= said.length / 2) text = (d.from.trim() ? d.from.replace(/\s*$/, ' ') : '') + j.text; // bien plus court : il manque un bout, on garde le brouillon
     } catch {}
     const ta = $('#prompt');
-    if (!d.away && ta) { if (ta.value === draft) { ta.value = text; autoGrow(ta); updateReco(); } else text = ta.value; }
+    if (!d.away && ta) { if (ta.value === draft) { ta.value = text; autoGrow(ta); updateReco(); if (text !== draft && !calm()) ta.animate(FX.fix, { duration: 350, easing: 'ease-out' }); } else text = ta.value; }
     if (dict === d) { dict = null; $('#micBtn')?.classList.remove('busy'); }
     return text;
   })();
@@ -579,7 +593,7 @@ function startRec(d) {
     let fin = '', tmp = '';
     for (let i = d.skip; i < e.results.length; i++) { const r = e.results[i]; r.isFinal ? (fin += r[0].transcript) : (tmp += r[0].transcript); }
     d.said = fin + tmp; d.n = e.results.length;
-    t.value = d.last = d.base + d.said; autoGrow(t); updateReco();
+    t.value = d.last = d.base + d.said; autoGrow(t); t.scrollTop = t.scrollHeight; updateReco();
   };
   rec.onerror = e => {
     if (['not-allowed', 'service-not-allowed', 'audio-capture'].includes(e.error)) { d.fatal = true; toast(e.error === 'audio-capture' ? 'Aucun micro trouvé' : 'Autorise le micro pour Claude Pilot dans ton navigateur'); }
@@ -592,9 +606,24 @@ function startRec(d) {
     if (!d.userStop && !d.fatal) toast('La dictée s’est arrêtée : reclique sur le micro');
     dict = null; $('#micBtn')?.classList.remove('rec');
   };
+  if (ta) voiceText(ta);
   try { rec.start(); $('#micBtn')?.classList.add('rec'); } catch { dict = null; $('#micBtn')?.classList.remove('rec'); }
 }
-function autoGrow(ta) { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 260) + 'px'; }
+function autoGrow(ta) { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 260) + 'px'; voiceText(ta); }
+// Pendant la dictée, les nouveaux mots apparaissent en douceur : une copie du texte, posée exactement sur la zone de saisie (dont le texte devient transparent)
+function voiceText(ta) {
+  const g = ta.nextElementSibling; if (!dict?.rec || dict.done || !g?.matches('.voice-text')) return;
+  const words = ta.value.match(/\s+|\S+/g) || []; let n = 0;
+  words.forEach((w, i) => {
+    const old = g.children[i]; if (old) { if (old.textContent !== w) old.textContent = w; return; }
+    const el = document.createElement('span'); el.textContent = w;
+    if (dict.said) { el.className = 'new'; el.style.animationDelay = Math.min(n++, 12) * 18 + 'ms'; }
+    g.append(el);
+  });
+  while (g.children.length > words.length) g.lastChild.remove();
+  g.style.width = ta.clientWidth + 'px'; g.scrollTop = ta.scrollTop; ta.onscroll = () => { g.scrollTop = ta.scrollTop; };
+  ta.parentNode.classList.add('on');
+}
 
 // ================== Envoi / exécution ==================
 // opt : sessionId (envoyer dans une autre conversation que celle affichée), cwd, model, effort, attach, fromQueue
@@ -617,6 +646,7 @@ async function send(forcedPrompt, opt = {}) {
   if (!text) return;
   // Dictée : le message part tout de suite à l'écran avec le brouillon ; Claude reçoit la version précise dès qu'elle est prête (2 à 3 s)
   const d = ta && forcedPrompt == null && dict?.mr ? dict : null, precised = d && finishDictation(), later = precised && text === d.draft.trim() ? precised : null;
+  if (ta) bubbleFx('fly', text);
   const key = sid || 'draft';
   const prev = S.live.get(key);
   const sess = sid ? byId(sid) : null;
@@ -631,7 +661,7 @@ async function send(forcedPrompt, opt = {}) {
     if (later || prev.pending || !prev.runId) { // affiché tout de suite, transmis dans l'ordre dès que la dictée est corrigée et Claude démarré
       const shown = { role: 'user', text };
       prev.items.push(shown); prev.spoke = true; if (viewing) renderMsgs(true);
-      const turn = prev.pending = Promise.all([later, prev.pending]); text = (await turn)[0]?.trim() || text;
+      const turn = prev.pending = Promise.all([later, prev.pending]); text = (await turn)[0]?.trim() || text; if (text !== shown.text) bubbleFx('fix', text);
       if (prev.pending === turn) prev.pending = null;
       for (let i = 0; !prev.runId && prev.running && i < 300; i++) await new Promise(r => setTimeout(r, 100));
       prev.items.splice(prev.items.indexOf(shown), 1);
@@ -666,7 +696,7 @@ async function send(forcedPrompt, opt = {}) {
   if (viewing) { renderMsgs(true); renderComposerState(); } else renderSide();
   try {
     if (later) {
-      userItem.text = text = (await later).trim() || text; queueMsgs();
+      text = (await later).trim() || text; if (text !== userItem.text) bubbleFx('fix', text); userItem.text = text; queueMsgs();
       if (live.stopping) { live.items = live.items.filter(m => m !== userItem); live.running = live.thinking = false; queueMsgs(); renderComposerState(); return giveBack(text, att, sid); }
     }
     const j = await api('/api/run', { sessionId: sid, cwd, prompt: text + scope + attachText(att), model: isSlash ? '' : model, effort: isSlash ? '' : effort, permissionMode: S.state.permissionMode, name: sid ? undefined : text.slice(0, 60), docsKey });
@@ -917,6 +947,18 @@ function bindScroll() {
   bindScroll.upd = upd;
 }
 // Pendant que Claude écrit, au plus un affichage toutes les 60 ms
+// Message envoyé : sa bulle monte depuis la zone de saisie ('fly') ; dictée corrigée : son texte se remet au net ('fix')
+const FX = { fly: [{ transform: 'translateY(70px) scale(.94)', opacity: 0 }, { opacity: 1, offset: .45 }, { transform: 'none', opacity: 1 }], fix: [{ opacity: .4, filter: 'blur(3px)' }, { opacity: 1, filter: 'none' }] };
+let fx = null;
+function bubbleFx(kind, text) { if (!calm()) fx = { kind, text, asked: Date.now() }; }
+function playFx(box) {
+  if (!fx) return;
+  const ms = fx.kind === 'fly' ? 460 : 350, now = Date.now();
+  if (now - (fx.start || fx.asked + 3000) > ms) { fx = null; return; }
+  const el = [...box.querySelectorAll('.msg.user .bubble')].pop(); if (!el || el === fx.el || (!fx.start && el.textContent !== fx.text)) return;
+  fx.start ??= now; fx.el = el; // bulle redessinée en cours de route : l'animation reprend où elle en était
+  el.animate(FX[fx.kind], { duration: ms, easing: fx.kind === 'fly' ? 'cubic-bezier(.2,.9,.25,1.15)' : 'ease-out' }).currentTime = now - fx.start;
+}
 function queueMsgs() { if (!queueMsgs.t) queueMsgs.t = setTimeout(() => { queueMsgs.t = 0; if (S.view === 'session') renderMsgs(); }, 60); }
 // Ne remplace que les blocs qui ont changé : le reste de la conversation ne bouge pas
 function patchMsgs(box, parts) {
@@ -960,6 +1002,7 @@ function renderMsgs(forceBottom) {
   if (live?.running && (live.thinking || last.role !== 'tool') && !(last.role === 'assistant' && last.streaming)) add(`<div class="msg working">${PILO.replace('class="pilo"', 'class="pilo bob"')}${live.bg ? 'En arrière-plan : ' + esc(live.bg.join(', ')) + '. Tu peux continuer à lui écrire.' : hidden(live) ? 'Petit rangement de la conversation…' : 'Claude réfléchit…'}</div>`);
   patchMsgs(box, h);
   if (stick) box.scrollTop = box.scrollHeight;
+  playFx(box);
   bindScroll.upd?.();
 }
 // Plan de Claude (TodoWrite) : visible pendant et juste après un run
