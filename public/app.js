@@ -115,6 +115,9 @@ function markDone(id) {
   S.done.add(id); saveDone();
   renderSide();
 }
+// Tu reviens sur la fenêtre alors que cette conversation est déjà ouverte : tu vois la fin, plus besoin du vert
+function seen() { if (S.view === 'session' && document.visibilityState === 'visible' && S.done.delete(S.current)) { saveDone(); renderSide(); } }
+document.addEventListener('visibilitychange', seen); window.addEventListener('focus', seen);
 
 // ================== Formats ==================
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -275,7 +278,9 @@ function matches(s) {
   const q = S.search.toLowerCase();
   return (s.title + ' ' + s.folder + ' ' + s.lastPrompt).toLowerCase().includes(q);
 }
-function isRunning(s) { return s.running || S.live.get(s.id)?.running; }
+// le compactage automatique ne compte pas comme un travail : la carte reste « Terminé »
+const hidden = l => !!(l?.running && l.auto && !l.spoke);
+function isRunning(s) { const l = S.live.get(s.id); return !hidden(l) && (s.running || l?.running); }
 function convHTML(s) {
   const active = S.view === 'session' && S.current === s.id ? ' active' : '';
   const st = isRunning(s) ? 'working' : S.done.has(s.id) ? 'done' : '';
@@ -645,8 +650,8 @@ async function send(forcedPrompt, opt = {}) {
   if (ta && forcedPrompt == null) { ta.value = ''; autoGrow(ta); stopDictation(); }
   if (!sid) { S.state.lastCwd = cwd; api('/api/state', { lastCwd: cwd }); }
   // on garde à l'écran ce qui a déjà été échangé pendant cette visite
-  const userItem = { role: 'user', text, attach: att.map(a => a.path) };
-  const live = { startedAt: Date.now(), running: true, thinking: true, items: [...(prev?.items || []), userItem], runId: null, sessionId: sid, cwd, auto: opt.auto };
+  const userItem = { role: 'user', text, attach: att.map(a => a.path), hide: !!opt.auto };
+  const live = { startedAt: Date.now(), running: true, thinking: true, items: [...(prev?.items || []), userItem], runId: null, sessionId: sid, cwd, auto: opt.auto, from: prev?.items?.length || 0 };
   S.live.set(key, live);
   if (viewing && S.view !== 'session') { S.draftCwd = cwd; show('session'); renderSessionView(); }
   if (viewing) { renderMsgs(true); renderComposerState(); } else renderSide();
@@ -680,7 +685,7 @@ function follow(live, key, cur = null) {
     if (e.k === 'session') {
       live.sessionId = e.sessionId;
       if (key === 'draft') { const mine = S.live.get('draft') === live; if (mine) S.live.delete('draft'); S.live.set(e.sessionId, live); key = e.sessionId; if (mine && !S.current && S.view === 'session') { S.current = e.sessionId; S.messages.set(e.sessionId, []); } setTimeout(loadSessions, 800); }
-    } else if (e.k === 'user') { live.items.push({ role: 'user', text: e.text, id: e.id, wait: true }); live.bg = null; live.thinking = true; }
+    } else if (e.k === 'user') { live.items.push({ role: 'user', text: e.text, id: e.id, wait: true }); live.spoke = true; live.bg = null; live.thinking = true; }
     else if (e.k === 'background') { // Claude a répondu, mais un travail continue derrière : on peut lui parler sans rien couper
       live.bg = e.tasks.length ? e.tasks : null; live.thinking = true;
       if (live.bg) for (const m of (live.queue || []).splice(0)) api(`/api/run/${live.runId}/say`, { prompt: m.text + attachText(m.attach) }).then(j => { if (!j.ok) throw 0; }).catch(() => { (live.queue = live.queue || []).push(m); renderQueue(); });
@@ -694,7 +699,7 @@ function follow(live, key, cur = null) {
     else if (e.k === 'tool') { live.thinking = false; cur = null; const { k, ...it } = e; live.items.push(it); if (/\/documents\/(draft-)?[0-9a-f-]{36}\//.test(e.summary || '')) setTimeout(() => refreshDocsAfterRun(live), 1500); }
     else if (e.k === 'status') live.items.push({ role: 'marker', text: e.text });
     else if (e.k === 'result') {
-      cur = null;
+      cur = null; live.ctx = e.ctx;
       if (e.interrupted) live.items.push({ role: 'marker', text: 'Interrompu' });
       else if (e.isError) live.items.push(errItem(e, 'Erreur'));
       live.items.push({ role: 'result', text: `${(e.durationMs / 1000 || 0).toFixed(0)} s` });
@@ -709,12 +714,14 @@ function follow(live, key, cur = null) {
         else if (ta && S.current === live.sessionId) { ta.value = [...unread, ta.value].filter(Boolean).join('\n\n'); autoGrow(ta); }
       }
       live.running = false; live.thinking = false; es.close(); S.wasRunning.delete(live.sessionId);
+      const ended = byId(live.sessionId); if (ended) ended.running = false; // sinon la carte reste « en cours » jusqu'à la prochaine mise à jour
       for (const [k, v] of S.found) if (!v) S.found.delete(k); // un fichier introuvable au début a pu être créé depuis
       if (live.queue?.length && !live.stopping) {
         const q = live.queue.splice(0), last = q[q.length - 1];
         setTimeout(() => send(q.map(m => m.text).join('\n\n'), { sessionId: live.sessionId, cwd: live.cwd, model: last.model, effort: last.effort, attach: q.flatMap(m => m.attach || []), fromQueue: true }), 300);
-      } else markDone(live.sessionId);
+      } else if (!live.auto || live.spoke) markDone(live.sessionId);
       setTimeout(() => loadSessions().then(() => { if (!live.stopping && !live.queue?.length) autoCompact(live); }), 600); renderComposerState(); refreshDocsAfterRun(live); }
+    if (live.auto && !live.spoke) for (const m of live.items.slice(live.from)) if (m.role !== 'error') m.hide = true;
     const showing = (S.current && S.current === live.sessionId) || (!S.current && key === 'draft');
     if (showing && S.view === 'session') queueMsgs();
   };
@@ -737,10 +744,9 @@ const AUTO_COMPACT = '/compact Garde l’essentiel : consignes de l’utilisateu
 function autoCompact(live) {
   const lim = +(S.state.autoCompact ?? 250000);
   const s = live.sessionId && byId(live.sessionId);
-  if (!lim || !s || live.auto === 'compact' || (s.ctx || 0) < lim) return;
+  if (!lim || !s || live.auto === 'compact' || (live.ctx ?? s.ctx ?? 0) < lim) return;
   if ([...S.live.values()].some(l => l.running && l.sessionId === live.sessionId)) return; // un autre message est déjà parti
   const next = live.auto === 'save' ? 'compact' : 'save';
-  toast(next === 'save' ? `Contexte à ${fmtK(s.ctx)} : Claude range l’essentiel puis compacte` : 'Compactage de la conversation…');
   send(next === 'save' ? AUTO_SAVE : AUTO_COMPACT, { sessionId: live.sessionId, cwd: live.cwd, fromQueue: true, auto: next });
 }
 async function stopRun() {
@@ -917,7 +923,7 @@ function renderMsgs(forceBottom) {
   const key = S.current || 'draft';
   const hist = S.current ? (S.messages.get(S.current) || null) : [];
   const live = S.live.get(key);
-  const items = [...(hist || []), ...(live ? live.items : [])];
+  const items = [...(hist || []), ...(live ? live.items : [])].filter(m => !m.hide);
   renderPlan(live, items);
   if (hist === null && !live) { box._parts = null; box.innerHTML = `<div class="empty">Chargement de la conversation…</div>`; return; }
   if (!items.length) { box._parts = null; box.innerHTML = `<div class="empty">${PILO.replace('class="pilo"', 'class="pilo big-pilo"')}<div class="big">Nouvelle session</div>${S.draftCwd ? 'dans <b>' + esc(S.draftCwd.split('/').pop()) + '</b>. ' : ''}Décris ta tâche, le modèle et l’effort sont choisis pour toi.</div>`; return; }
@@ -933,7 +939,7 @@ function renderMsgs(forceBottom) {
     } else add(msgHTML(items[i++]));
   }
   const last = items[items.length - 1];
-  if (live?.running && (live.thinking || last.role !== 'tool') && !(last.role === 'assistant' && last.streaming)) add(`<div class="msg working">${PILO.replace('class="pilo"', 'class="pilo bob"')}${live.bg ? 'En arrière-plan : ' + esc(live.bg.join(', ')) + '. Tu peux continuer à lui écrire.' : 'Claude réfléchit…'}</div>`);
+  if (live?.running && (live.thinking || last.role !== 'tool') && !(last.role === 'assistant' && last.streaming)) add(`<div class="msg working">${PILO.replace('class="pilo"', 'class="pilo bob"')}${live.bg ? 'En arrière-plan : ' + esc(live.bg.join(', ')) + '. Tu peux continuer à lui écrire.' : hidden(live) ? 'Petit rangement de la conversation…' : 'Claude réfléchit…'}</div>`);
   patchMsgs(box, h);
   if (stick) box.scrollTop = box.scrollHeight;
   bindScroll.upd?.();
@@ -1748,7 +1754,7 @@ document.addEventListener('keydown', e => {
 async function attachRuns() {
   try {
     const { runs } = await api('/api/runs');
-    for (const r of runs) if (r.sessionId && !S.live.get(r.sessionId)?.running && ![...S.live.values()].some(l => l.runId === r.runId)) { const live = { running: true, thinking: true, startedAt: r.startedAt, cwd: r.cwd, items: r.prompt ? [{ role: 'user', text: r.prompt.replace(SCOPE_TEXT, '') }] : [], runId: r.runId, sessionId: r.sessionId }; S.live.set(r.sessionId, live); follow(live, r.sessionId); }
+    for (const r of runs) if (r.sessionId && !S.live.get(r.sessionId)?.running && ![...S.live.values()].some(l => l.runId === r.runId)) { const auto = r.prompt?.startsWith(AUTO_SAVE.slice(0, 70)) ? 'save' : r.prompt?.startsWith(AUTO_COMPACT.slice(0, 40)) ? 'compact' : undefined, live = { running: true, thinking: true, auto, from: 0, startedAt: r.startedAt, cwd: r.cwd, items: r.prompt ? [{ role: 'user', text: r.prompt.replace(SCOPE_TEXT, '') }] : [], runId: r.runId, sessionId: r.sessionId }; S.live.set(r.sessionId, live); follow(live, r.sessionId); }
   } catch {}
 }
 (async function init() {

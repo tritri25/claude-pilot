@@ -26,9 +26,9 @@ code { font-family: var(--mono); font-size: .88em; background: var(--hover); bor
 
 /* ---------- Barre latérale ---------- */
 .side { display: flex; flex-direction: column; gap: 14px; padding: 26px 18px 14px; background: var(--side); border-right: 1px solid var(--line); min-height: 0; }
-.brand { display: flex; align-items: center; gap: 9px; font-size: 23px; font-weight: 700; letter-spacing: -.6px; padding: 0 8px 8px; }
-.brand .pilo { width: 34px; height: 34px; }
-.brand span { color: var(--accent); margin-left: 1px; }
+.brand { display: flex; align-items: center; font-size: 23px; font-weight: 700; letter-spacing: -.6px; padding: 0 0 8px; }
+.brand .pilo { width: 34px; height: 34px; margin-right: 8px; }
+.brand span { color: var(--accent); margin-left: 4px; }
 
 .search { display: flex; align-items: center; gap: 8px; border: 1px solid var(--line-2); border-radius: var(--r-md); padding: 9px 12px; color: var(--faint); cursor: text; }
 .search input { border: 0; outline: 0; background: transparent; width: 100%; color: var(--ink); }

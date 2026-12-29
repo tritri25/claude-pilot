@@ -135,7 +135,7 @@ function cleanEnv() {
 }
 
 // ---------- index des sessions ----------
-const SCAN_VERSION = 3; // à incrémenter si la lecture des transcripts change
+const SCAN_VERSION = 4; // à incrémenter si la lecture des transcripts change
 let cache = readJSON(CACHE_FILE, {}); // filePath -> { mtimeMs, size, stats }
 let scan = { running: false, done: 0, total: 0 };
 let desktopById = new Map();
@@ -258,7 +258,7 @@ async function scanTranscript(file) {
     } else if (t === 'relocated') {
       try { const o = JSON.parse(line); if (o.relocatedCwd) s.cwd = o.relocatedCwd; } catch {}
     } else if (t === 'system' && line.includes('"compact_boundary"')) {
-      s.compactions++;
+      s.compactions++; s.ctx = +(/"postTokens":(\d+)/.exec(line)?.[1] || 0); // sinon l'ancienne taille resterait affichée jusqu'au message suivant
     }
   }
   return s;
@@ -377,7 +377,9 @@ async function readMessages(id, limit = 400, before = 0) {
   const f = listTranscriptFiles().find(x => x.id === id);
   if (!f) return [];
   const items = [];
-  const push = it => { items.push(it); if (items.length > limit * 1.5) items.splice(0, items.length - limit); };
+  // Le compactage automatique (rangement dans Essentiel.md puis /compact) n'est pas montré : on cache tout jusqu'au vrai message suivant
+  let hide = false;
+  const push = it => { if (hide) return; items.push(it); if (items.length > limit * 1.5) items.splice(0, items.length - limit); };
   const rl = readline.createInterface({ input: fs.createReadStream(f.file, { encoding: 'utf8' }), crlfDelay: Infinity });
   for await (const line of rl) {
     if (!line) continue;
@@ -387,20 +389,18 @@ async function readMessages(id, limit = 400, before = 0) {
     if (line.includes('"isSidechain":true')) continue;
     if (before && Date.parse(/"timestamp":"([^"]+)"/.exec(line)?.[1] || '') >= before) break; // le travail en cours est affiché en direct
     if (added) {
-      try { const a = JSON.parse(noImages(line)).attachment; const text = a?.type === 'queued_command' && a.commandMode === 'prompt' && userText(a.prompt); if (text && !eventTag(text)) push({ role: 'user', text: text.slice(0, 8000) }); } catch {}
+      try { const a = JSON.parse(noImages(line)).attachment; const text = a?.type === 'queued_command' && a.commandMode === 'prompt' && userText(a.prompt); if (text && !eventTag(text)) { hide = false; push({ role: 'user', text: text.slice(0, 8000) }); } } catch {}
       continue;
     }
-    if (t === 'system') {
-      if (line.includes('"compact_boundary"')) push({ role: 'marker', text: 'Contexte compacté (/compact)' });
-      continue;
-    }
+    if (t === 'system') continue;
     if (t === 'user') {
       if (line.includes('"tool_result"') || line.includes('"isMeta":true')) continue;
-      if (line.includes('"isCompactSummary":true')) { push({ role: 'marker', text: 'Résumé de contexte chargé' }); continue; }
+      if (line.includes('"isCompactSummary":true')) continue;
       const l = noImages(line); if (l.length > 400000) continue;
       let o; try { o = JSON.parse(l); } catch { continue; }
       const text = userText(o.message?.content);
       const ev = eventTag(text);
+      if (text) hide = text.startsWith('Le contexte de cette conversation devient long, elle va être compactée.') || line.includes('Garde l’essentiel : consignes de l’utilisateur');
       if (ev) push({ role: 'marker', text: ev });
       else if (text) push({ role: 'user', text: text.slice(0, 8000), ts: o.timestamp });
       continue;
@@ -708,6 +708,9 @@ function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name,
     if (o.type === 'system' && o.subtype === 'background_tasks_changed') { run.bg = (o.tasks || []).map(t => String(t.description || 'tâche').slice(0, 120)); settle(true); }
     if (run.closeTimer && /^(stream_event|assistant)$/.test(o.type)) { clearTimeout(run.closeTimer); run.closeTimer = null; }
     if (o.type === 'user' && run.waiting.delete(o.uuid)) emit({ k: 'seen', id: o.uuid });
+    // taille du contexte à cet instant : la page décide avec elle s'il faut compacter (l'historique relu a un temps de retard)
+    const us = o.type === 'assistant' && !o.parent_tool_use_id && o.message?.model !== '<synthetic>' && o.message?.usage;
+    if (us) run.ctx = (us.input_tokens || 0) + (us.cache_read_input_tokens || 0) + (us.cache_creation_input_tokens || 0) + (us.output_tokens || 0);
     if (o.type === 'stream_event') {
       const e = o.event;
       if (e?.type === 'content_block_delta' && e.delta?.type === 'text_delta') emit({ k: 'delta', text: e.delta.text });
@@ -727,11 +730,12 @@ function startRun({ sessionId, cwd, prompt, model, effort, permissionMode, name,
     } else if (o.type === 'system' && o.subtype === 'api_retry') {
       emit({ k: 'status', text: `Nouvelle tentative (${o.attempt}/${o.max_retries})…` });
     } else if (o.type === 'system' && o.subtype === 'compact_boundary') {
-      emit({ k: 'status', text: 'Contexte compacté' });
+      run.ctx = o.compact_metadata?.post_tokens || 0;
+      if (o.compact_metadata?.trigger !== 'auto') emit({ k: 'status', text: 'Contexte compacté' });
     } else if (o.type === 'result') {
       gotResult = true;
       const interrupted = run.stopped || /^abort/.test(o.terminal_reason || '');
-      emit({ k: 'result', interrupted, isError: !!o.is_error && !interrupted, text: o.result, cost: o.total_cost_usd, durationMs: o.duration_ms, turns: o.num_turns, usage: o.usage, authError: !!o.is_error && (o.api_error_status === 401 || /\/login|OAuth token|authentication_error/i.test(o.result || '')) });
+      emit({ k: 'result', ctx: run.ctx, interrupted, isError: !!o.is_error && !interrupted, text: o.result, cost: o.total_cost_usd, durationMs: o.duration_ms, turns: o.num_turns, usage: o.usage, authError: !!o.is_error && (o.api_error_status === 401 || /\/login|OAuth token|authentication_error/i.test(o.result || '')) });
       run.idle = true; settle(run.waiting.size && !o.is_error);
     }
   });
