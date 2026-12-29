@@ -410,7 +410,7 @@ a.group-t:hover { color: var(--accent-dark); }
 .wave i:nth-child(even) { animation-delay: -.35s; } .wave i:nth-child(3n) { animation-delay: -.7s; }
 .wave.live i { animation: none; transition: transform .06s linear; }
 .voice { position: relative; }
-.voice-text { display: none; position: absolute; top: 0; left: 0; height: 100%; overflow: hidden; pointer-events: none; font-size: 16px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: break-word; }
+.voice-text { display: none; position: absolute; top: 0; left: 0; overflow: hidden; pointer-events: none; font-size: 16px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: break-word; }
 .composer:has(#micBtn.rec) .voice.on textarea { color: transparent; caret-color: var(--accent); }
 .composer:has(#micBtn.rec) .voice.on .voice-text { display: block; }
 .voice-text .new { animation: word .45s ease-out backwards; }

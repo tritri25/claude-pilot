@@ -475,6 +475,7 @@ async function sendAway(text, cwd) {
 function bindComposer(root) {
   const tg = $('#targetSel', root); if (tg) tg.onchange = e => { S.composer.target = e.target.value; };
   const ta = $('#prompt', root);
+  ta.value = texts.get(S.current || 'draft') || ''; if (ta.value) autoGrow(ta);
   ta.addEventListener('input', () => { autoGrow(ta); updateReco(); });
   ta.addEventListener('paste', e => { const f = [...(e.clipboardData?.files || [])]; if (f.length) { e.preventDefault(); uploadFiles(f, { attach: true }); } });
   ta.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
@@ -576,11 +577,16 @@ async function toWav(blob) {
   pcm.forEach((v, i) => b.setInt16(44 + i * 2, Math.max(-1, Math.min(1, v)) * 32767, true));
   return b.buffer;
 }
+// La phrase en cours a-t-elle disparu ? (Chrome la retouche sans cesse : on compare les mots, pas le texte exact)
+function forgot(before, now) {
+  const w = s => s.toLowerCase().match(/[\p{L}\p{N}]+/gu) || [], old = w(before), cur = new Set(w(now));
+  return old.length > 2 && old.filter(x => cur.has(x)).length < old.length / 2;
+}
 function startRec(d) {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   const ta = $('#prompt');
   if (d.last !== undefined && ta && ta.value !== d.last) d.edited = true;
-  Object.assign(d, { base: ta?.value.trim() ? ta.value.replace(/\s*$/, ' ') : (ta?.value || ''), said: '', skip: 0, n: 0, last: ta?.value ?? '', started: Date.now() });
+  Object.assign(d, { base: ta?.value.trim() ? ta.value.replace(/\s*$/, ' ') : (ta?.value || ''), said: '', fin: '', tmp: '', skip: 0, n: 0, nf: 0, last: ta?.value ?? '', started: Date.now() });
   const rec = d.rec = new SR(); rec.lang = 'fr-FR'; rec.continuous = true; rec.interimResults = true;
   rec.onresult = e => {
     if (dict !== d || d.rec !== rec) return;
@@ -588,11 +594,18 @@ function startRec(d) {
     if (t.value !== d.last) { // le texte a changé sans la dictée
       d.edited = true;
       if (d.said && t.value.endsWith(d.said)) d.base = t.value.slice(0, -d.said.length);
-      else { d.base = t.value.trim() ? t.value.replace(/\s*$/, ' ') : ''; d.skip = d.n; }
+      else { d.base = t.value.trim() ? t.value.replace(/\s*$/, ' ') : ''; d.skip = d.n; d.fin = d.tmp = ''; }
     }
-    let fin = '', tmp = '';
-    for (let i = d.skip; i < e.results.length; i++) { const r = e.results[i]; r.isFinal ? (fin += r[0].transcript) : (tmp += r[0].transcript); }
-    d.said = fin + tmp; d.n = e.results.length;
+    // Chrome oublie parfois ce qu'il a entendu (silence, autre onglet) : le texte déjà affiché n'est jamais effacé, la suite s'écrit derrière
+    let fin, tmp, nf;
+    const read = () => { fin = tmp = ''; nf = 0; [...e.results].forEach((r, i) => { if (r.isFinal) nf = i + 1; if (i >= d.skip) r.isFinal ? (fin += r[0].transcript) : (tmp += r[0].transcript); }); return fin + tmp; };
+    let reset = e.results.length < d.nf; if (reset) d.skip = 0;
+    const all = read(); reset ||= !all.startsWith(d.fin);
+    const rest = reset ? all : all.slice(d.fin.length);
+    if (!rest.trim() && (reset || d.tmp.trim())) return;
+    const gone = forgot(d.tmp, rest);
+    if (reset || gone) { d.base = (d.base + d.fin + (gone ? d.tmp : '')).replace(/\s*$/, ' '); d.skip = reset ? 0 : Math.max(d.skip, d.nf); read(); }
+    Object.assign(d, { fin, tmp, nf, n: e.results.length, said: /\S$/.test(d.base) ? fin + tmp : (fin + tmp).trimStart() });
     t.value = d.last = d.base + d.said; autoGrow(t); t.scrollTop = t.scrollHeight; updateReco();
   };
   rec.onerror = e => {
@@ -609,7 +622,8 @@ function startRec(d) {
   if (ta) voiceText(ta);
   try { rec.start(); $('#micBtn')?.classList.add('rec'); } catch { dict = null; $('#micBtn')?.classList.remove('rec'); }
 }
-function autoGrow(ta) { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 260) + 'px'; voiceText(ta); }
+const texts = new Map(); // texte pas encore envoyé, gardé pour chaque conversation quand l'écran change
+function autoGrow(ta) { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 260) + 'px'; if (ta.id === 'prompt') texts.set(S.current || 'draft', ta.value); voiceText(ta); }
 // Pendant la dictée, les nouveaux mots apparaissent en douceur : une copie du texte, posée exactement sur la zone de saisie (dont le texte devient transparent)
 function voiceText(ta) {
   const g = ta.nextElementSibling; if (!dict?.rec || dict.done || !g?.matches('.voice-text')) return;
@@ -621,7 +635,7 @@ function voiceText(ta) {
     g.append(el);
   });
   while (g.children.length > words.length) g.lastChild.remove();
-  g.style.width = ta.clientWidth + 'px'; g.scrollTop = ta.scrollTop; ta.onscroll = () => { g.scrollTop = ta.scrollTop; };
+  g.style.width = ta.clientWidth + 'px'; g.style.height = ta.clientHeight + 'px'; g.scrollTop = ta.scrollTop; ta.onscroll = () => { g.scrollTop = ta.scrollTop; };
   ta.parentNode.classList.add('on');
 }
 
@@ -732,7 +746,7 @@ function follow(live, key, cur = null) {
     const e = JSON.parse(ev.data);
     if (e.k === 'session') {
       live.sessionId = e.sessionId;
-      if (key === 'draft') { const mine = S.live.get('draft') === live; if (mine) S.live.delete('draft'); S.live.set(e.sessionId, live); key = e.sessionId; if (mine && !S.current && S.view === 'session') { S.current = e.sessionId; S.messages.set(e.sessionId, []); } setTimeout(loadSessions, 800); }
+      if (key === 'draft') { const mine = S.live.get('draft') === live; if (mine) S.live.delete('draft'); S.live.set(e.sessionId, live); key = e.sessionId; if (mine && !S.current && S.view === 'session') { texts.set(e.sessionId, texts.get('draft') || ''); texts.delete('draft'); S.current = e.sessionId; S.messages.set(e.sessionId, []); } setTimeout(loadSessions, 800); }
     } else if (e.k === 'user') { live.items.push({ role: 'user', text: e.text, id: e.id, wait: true }); live.spoke = true; live.bg = null; live.thinking = true; }
     else if (e.k === 'background') { // Claude a répondu, mais un travail continue derrière : on peut lui parler sans rien couper
       live.bg = e.tasks.length ? e.tasks : null; live.thinking = true;
