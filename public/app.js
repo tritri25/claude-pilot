@@ -531,7 +531,7 @@ function finishDictation() {
   const d = dict; if (!d || d.done) return d?.done;
   d.userStop = true;
   if (d.rec) { d.rec.onresult = null; try { d.rec.abort(); } catch {} }
-  const draft = $('#prompt')?.value || '';
+  const draft = d.draft = $('#prompt')?.value || '';
   const edited = d.edited || (d.last !== undefined && draft !== d.last); // tu as corrigé à la main : on n'y touche pas
   if (d.mr?.state !== 'recording' || edited) { closeMic(d); dict = null; $('#micBtn')?.classList.remove('rec'); return Promise.resolve(draft); }
   $('#micBtn')?.classList.replace('rec', 'busy');
@@ -599,8 +599,8 @@ function autoGrow(ta) { ta.style.height = 'auto'; ta.style.height = Math.min(ta.
 // ================== Envoi / exécution ==================
 // opt : sessionId (envoyer dans une autre conversation que celle affichée), cwd, model, effort, attach, fromQueue
 async function send(forcedPrompt, opt = {}) {
-  // Dictée précise en cours : on attend son texte (2 à 3 s). Si tu changes de conversation entre-temps, il part quand même dans la bonne.
-  if (dict?.mr && forcedPrompt == null) {
+  // Rien d'écrit encore (dictée très courte) : on attend le texte précis. Si tu changes de conversation entre-temps, il part quand même dans la bonne.
+  if (dict?.mr && forcedPrompt == null && !$('#prompt')?.value.trim()) {
     const d = dict; if (d.sending) return; d.sending = true;
     const id = S.current, cwd = (id && byId(id)?.cwd) || S.draftCwd, attach = S.attach.slice(), { model, effort } = S.composer;
     const t = (await finishDictation())?.trim();
@@ -613,24 +613,34 @@ async function send(forcedPrompt, opt = {}) {
   const sid = 'sessionId' in opt ? opt.sessionId : S.current;
   const viewing = sid === S.current;
   const ta = viewing ? $('#prompt') : null;
-  const text = forcedPrompt ?? ta?.value.trim();
+  let text = forcedPrompt ?? ta?.value.trim();
   if (!text) return;
+  // Dictée : le message part tout de suite à l'écran avec le brouillon ; Claude reçoit la version précise dès qu'elle est prête (2 à 3 s)
+  const d = ta && forcedPrompt == null && dict?.mr ? dict : null, precised = d && finishDictation(), later = precised && text === d.draft.trim() ? precised : null;
   const key = sid || 'draft';
   const prev = S.live.get(key);
   const sess = sid ? byId(sid) : null;
   const cwd = opt.cwd || sess?.cwd || prev?.cwd || S.draftCwd;
-  if (!sid && viewing && S.composer.target && forcedPrompt == null) return sendAway(text, cwd);
+  if (!sid && viewing && S.composer.target && forcedPrompt == null) return sendAway((await later)?.trim() || text, cwd);
   if (!cwd) { toast("Choisis d'abord un dossier"); return; }
   // Claude travaille encore : la consigne lui est transmise en route ; à défaut (commande /…), elle attend son tour
   if (prev?.running && !opt.fromQueue) {
     const attach = opt.attach || S.attach.splice(0);
     if (ta) { ta.value = ''; autoGrow(ta); stopDictation(); }
     renderAttach();
+    if (later || prev.pending || !prev.runId) { // affiché tout de suite, transmis dans l'ordre dès que la dictée est corrigée et Claude démarré
+      const shown = { role: 'user', text };
+      prev.items.push(shown); prev.spoke = true; if (viewing) renderMsgs(true);
+      const turn = prev.pending = Promise.all([later, prev.pending]); text = (await turn)[0]?.trim() || text;
+      if (prev.pending === turn) prev.pending = null;
+      for (let i = 0; !prev.runId && prev.running && i < 300; i++) await new Promise(r => setTimeout(r, 100));
+      prev.items.splice(prev.items.indexOf(shown), 1);
+      if (prev.stopping || !prev.runId) { queueMsgs(); return giveBack(text, attach, prev.sessionId || sid); }
+    }
     // Claude reçoit la consigne en route : il l'ajoute à ce qu'il fait, sans s'arrêter
-    for (let i = 0; !prev.runId && prev.running && i < 50; i++) await new Promise(r => setTimeout(r, 100)); // Claude démarre tout juste
     if ((!text.startsWith('/') || prev.bg) && prev.runId && !prev.stopping) {
       try { if ((await api(`/api/run/${prev.runId}/say`, { prompt: text + attachText(attach) })).ok) return; } catch {}
-      if (!prev.running) return send(text, { sessionId: prev.sessionId, cwd: prev.cwd, attach, fromQueue: true, model: S.composer.model, effort: S.composer.effort }); // il venait de finir
+      if (!prev.running) return send(text, { sessionId: prev.sessionId, cwd: prev.cwd, attach, fromQueue: !S.live.get(prev.sessionId)?.running, model: S.composer.model, effort: S.composer.effort }); // il venait de finir
     }
     prev.queue = prev.queue || [];
     prev.queue.push({ text, model: S.composer.model, effort: S.composer.effort, attach });
@@ -643,8 +653,7 @@ async function send(forcedPrompt, opt = {}) {
   const effort = opt.effort || S.composer.effort || r?.effort || '';
   const isSlash = text.startsWith('/');
   const att = isSlash ? [] : (opt.attach || (viewing ? S.attach.splice(0) : []));
-  let prompt = !isSlash && S.composer.scope ? text + SCOPE_TEXT : text;
-  prompt += attachText(att);
+  const scope = !isSlash && S.composer.scope ? SCOPE_TEXT : '';
   const docsKey = sess?.docsKey || (viewing ? currentDocsKey() : undefined);
   renderAttach();
   if (ta && forcedPrompt == null) { ta.value = ''; autoGrow(ta); stopDictation(); }
@@ -656,12 +665,21 @@ async function send(forcedPrompt, opt = {}) {
   if (viewing && S.view !== 'session') { S.draftCwd = cwd; show('session'); renderSessionView(); }
   if (viewing) { renderMsgs(true); renderComposerState(); } else renderSide();
   try {
-    const j = await api('/api/run', { sessionId: sid, cwd, prompt, model: isSlash ? '' : model, effort: isSlash ? '' : effort, permissionMode: S.state.permissionMode, name: sid ? undefined : text.slice(0, 60), docsKey });
+    if (later) {
+      userItem.text = text = (await later).trim() || text; queueMsgs();
+      if (live.stopping) { live.items = live.items.filter(m => m !== userItem); live.running = live.thinking = false; queueMsgs(); renderComposerState(); return giveBack(text, att, sid); }
+    }
+    const j = await api('/api/run', { sessionId: sid, cwd, prompt: text + scope + attachText(att), model: isSlash ? '' : model, effort: isSlash ? '' : effort, permissionMode: S.state.permissionMode, name: sid ? undefined : text.slice(0, 60), docsKey });
     live.runId = j.runId;
     follow(live, key);
   } catch (e) {
     live.running = false; live.items.push({ role: 'error', text: e.message }); if (viewing) { renderMsgs(true); renderComposerState(); }
   }
+}
+// Stop juste après l'envoi : le message revient dans la zone de saisie
+function giveBack(text, attach, sid) {
+  const ta = S.current === sid && $('#prompt'); if (!ta) return;
+  ta.value = [text, ta.value].filter(Boolean).join('\n\n'); autoGrow(ta); S.attach.push(...attach); renderAttach();
 }
 const attachText = att => att.length ? '\n\nDocuments joints (lis-les si c’est utile pour la tâche) :\n' + att.map(a => '- ' + a.path).join('\n') : '';
 // Une nouvelle session vient d'être lancée et n'a pas encore son numéro : on la détache,
