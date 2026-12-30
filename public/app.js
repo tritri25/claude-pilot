@@ -152,11 +152,11 @@ function md(src) {
   s = esc(s);
   const fileLink = (label, p) => `<a class="file-link" data-file="${p}">${label}</a>`;
   const inline = x => x
-    .replace(/`([^`]+)`/g, (m, c) => looksLikeFile(c.replace(/&amp;/g, '&')) ? fileLink(`<code>${c}</code>`, c) : `<code>${c}</code>`)
+    .replace(/`([^`]+)`/g, (m, c) => isPath(c.replace(/&amp;/g, '&')) ? fileLink(`<code>${c}</code>`, c) : `<code>${c}</code>`)
     .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
     .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<i>$2</i>')
     .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
-    .replace(/!?\[([^\]]*)\]\((?:&lt;)?((?:[^()\n]|\([^()\n]*\))+?)(?:&gt;)?\)/g, (m, l, p) => looksLikeFile(p.replace(/&amp;/g, '&')) ? fileLink(l || p.split(/[\\/]/).pop(), p) : `<code>${l}</code>`);
+    .replace(/!?\[([^\]]*)\]\((?:&lt;)?((?:[^()\n]|\([^()\n]*\))+?)(?:&gt;)?\)/g, (m, l, p) => isPath(p.replace(/&amp;/g, '&')) ? fileLink(l || p.split(/[\\/]/).pop(), p) : `<code>${l}</code>`);
   const out = []; let list = null; let table = null;
   const flushList = () => { if (list) { out.push(`<${list.t}>${list.items.map(i => `<li>${inline(i)}</li>`).join('')}</${list.t}>`); list = null; } };
   const flushTable = () => { if (table) { out.push('<table>' + table.map((r, i) => '<tr>' + r.map(c => i === 0 ? `<th>${inline(c)}</th>` : `<td>${inline(c)}</td>`).join('') + '</tr>').join('') + '</table>'); table = null; } };
@@ -1517,10 +1517,13 @@ const looksLikeFile = c => !/^https?:/.test(c) && (/^(~[\\/]|\/|[A-Za-z]:[\\/])[
 // S.found : ce que le serveur a trouvé pour chaque fichier (chemin réel, ou false s'il est introuvable)
 const SHOW_RE = /\.(png|jpe?g|gif|webp|avif|svg|mp4|webm|mov|m4v|mp3|m4a|wav|ogg|pdf|docx?|xlsx?|pptx?)$/i;
 const docsCtx = () => ({ key: currentDocsKey(), cwd: (S.current && byId(S.current)?.cwd) || S.draftCwd || '' });
+// Un dossier de l'ordinateur (« ~/Downloads/Vidéos/V37 »), pas une commande ni une adresse du genre /api/truc
+const looksLikeFolder = c => /^(~|\/Users\/[^/]+|\/home\/[^/]+|\/Volumes|(\/private)?\/tmp|[A-Za-z]:)[\\/][^<>"|*?\n…]+$/.test(c);
+const isPath = c => looksLikeFile(c) || looksLikeFolder(c);
 function citedFiles(text) {
   const out = new Set(), src = String(text || '').replace(/```[\s\S]*?```/g, '');
   for (const re of [/\]\(<?((?:[^()\n<>]|\([^()\n]*\))+)>?\)/g, /`([^`\n]+)`/g, /(?:^|[\s(«"])((?:~[\\/]|\/|[A-Za-z]:[\\/])[^\s`"<>|*?]+)/g])
-    for (const m of src.matchAll(re)) { const p = m[1].trim().replace(/[.,;:)]+$/, ''); if (SHOW_RE.test(p) && looksLikeFile(p)) out.add(p); }
+    for (const m of src.matchAll(re)) { const p = m[1].trim().replace(/[.,;:)]+$/, ''); if (SHOW_RE.test(p) ? looksLikeFile(p) : looksLikeFolder(p) && !looksLikeFile(p)) out.add(p); }
   return [...out].slice(0, 12);
 }
 function citedHTML(text) {
@@ -1530,6 +1533,7 @@ function citedHTML(text) {
     const hit = S.found.get(key + '|' + p);
     if (hit === undefined) { wantFiles(p); continue; }
     if (!hit || seen.has(hit)) continue; seen.add(hit);
+    if (hit.endsWith('|dir')) { const d = hit.slice(0, -4); chips += `<button class="file-chip" data-file="${esc(d)}"><span class="doc-ic">${ic('folder')}</span><span>${esc(d.split(/[\\/]/).pop())}</span><b>Voir le dossier</b></button>`; continue; }
     const name = esc(hit.split(/[\\/]/).pop()), kind = VIEW_KIND(extOf(hit)), f = esc(hit);
     if (kind === 'image' || extOf(hit) === 'svg') media += `<figure class="shot"><img src="${viewUrl(hit)}" alt="${name}" data-file="${f}" title="Cliquer pour agrandir"><figcaption>${name}</figcaption></figure>`;
     else if (kind === 'video') media += `<figure class="shot"><video src="${viewUrl(hit)}" controls preload="metadata"></video><figcaption>${name}</figcaption></figure>`;
@@ -1550,10 +1554,36 @@ function wantFiles(p) {
     wantFiles.q = null;
     try {
       const { files } = await api('/api/locate', { paths: q.paths, key: q.key, cwd: q.cwd });
-      q.paths.forEach((x, i) => S.found.set(q.key + '|' + x, files[i]?.path || false));
+      q.paths.forEach((x, i) => S.found.set(q.key + '|' + x, files[i]?.dir ? files[i].show && files[i].path + '|dir' : files[i]?.path || false));
       if (files.some(f => f.path)) renderMsgs();
     } catch { q.paths.forEach(x => S.found.delete(q.key + '|' + x)); }
   }, 30);
+}
+// Dossier cité par Claude : ses vidéos et images, lisibles sur place ; le reste en boutons
+function openFolder(hit) {
+  closeViewer();
+  const box = document.createElement('div'); box.className = 'viewer-back'; box.id = 'viewer'; box.dataset.dir = hit.path;
+  const shots = [], chips = [];
+  for (const f of hit.dir) {
+    const n = esc(f.name), kind = VIEW_KIND(extOf(f.path)), src = viewUrl(f.path);
+    if (kind === 'video') shots.push(`<figure class="shot"><video data-src="${src}" controls preload="metadata"></video><figcaption title="${n}">${n}</figcaption></figure>`);
+    else if (kind === 'image') shots.push(`<figure class="shot"><img src="${src}" loading="lazy" alt="${n}" data-file="${esc(f.path)}"><figcaption title="${n}">${n}</figcaption></figure>`);
+    else chips.push(`<button class="file-chip" data-file="${esc(f.path)}"><span class="doc-ic">${ic('file')}<small>${esc(extOf(f.path).slice(0, 4).toUpperCase())}</small></span><span>${n}</span></button>`);
+  }
+  box.innerHTML = `<div class="viewer"><div class="viewer-head"><span class="doc-ic">${ic('folder')}</span>
+      <div class="viewer-t"><div class="doc-n">${esc(hit.path.split(/[\\/]/).pop())}</div><div class="doc-m">${esc(hit.path.replace(window.PILOT_HOME, '~'))}</div></div>
+      <button class="btn btn-sm" data-vact="app">${ic('folder')} Ouvrir dans ${window.PILOT_OS === 'win' ? 'l’Explorateur' : 'le Finder'}</button>
+      <button class="icon-btn" data-vact="close" title="Fermer (Échap)">${ic('x')}</button></div>
+    <div class="viewer-body kind-dir">${chips.length ? `<div class="files-row">${chips.join('')}</div>` : ''}${shots.length ? `<div class="shots">${shots.join('')}</div>` : ''}${hit.dir.length ? '' : '<div class="viewer-msg">Aucun fichier à afficher dans ce dossier.</div>'}</div></div>`;
+  document.body.appendChild(box);
+  // chaque vidéo se charge quand elle arrive à l'écran
+  const io = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting) { e.target.src = e.target.dataset.src; io.unobserve(e.target); } }), { root: $('.viewer-body', box), rootMargin: '200px' });
+  $$('video', box).forEach(v => io.observe(v));
+  box.addEventListener('click', e => {
+    const a = e.target.closest('[data-vact]')?.dataset.vact;
+    if (e.target === box || a === 'close') closeViewer();
+    if (a === 'app') api('/api/open-file', { path: hit.path }).catch(err => toast(err.message));
+  });
 }
 async function openViewer(p, opt = {}) {
   // le serveur retrouve le fichier ; s'il est hors de la conversation, il en met une copie dans ses Documents
@@ -1563,6 +1593,7 @@ async function openViewer(p, opt = {}) {
     try { hit = (await api('/api/locate', { paths: [p], ...ctx, open: true })).files[0]; }
     catch {} // serveur pas encore redémarré après une mise à jour : on tente l'adresse telle quelle
     file = hit?.path || resolvePath(p) || String(p);
+    if (hit?.dir) return openFolder(hit);
     if (hit?.path) S.found.set(ctx.key + '|' + p, hit.path);
     if (hit?.copied) { toast('Copié dans les Documents de la conversation'); loadDocs(ctx.key).then(() => { renderDocsBtn(); renderMsgs(); }, () => {}); }
   }
@@ -1580,6 +1611,7 @@ async function openViewer(p, opt = {}) {
       ${file ? `<a class="btn btn-sm" href="${url}" target="_blank" rel="noopener">${ic('external')} Nouvel onglet</a>
       <button class="btn btn-sm" data-vact="app">Ouvrir avec l’app</button>
       <button class="btn btn-sm" data-vact="reveal">${ic('folder')} ${window.PILOT_OS === 'win' ? 'Explorateur' : 'Finder'}</button>` : ''}
+      ${opt.from ? '<button class="btn btn-sm" data-vact="back">Retour au dossier</button>' : ''}
       <button class="icon-btn" data-vact="close" title="Fermer (Échap)">${ic('x')}</button>
     </div>
     <div class="viewer-body kind-${kind}"><div class="note" style="padding:30px;text-align:center">Chargement…</div></div>
@@ -1589,6 +1621,7 @@ async function openViewer(p, opt = {}) {
     if (e.target === box) return closeViewer();
     const a = e.target.closest('[data-vact]'); if (!a) return;
     if (a.dataset.vact === 'close') closeViewer();
+    if (a.dataset.vact === 'back') openViewer(opt.from);
     if (a.dataset.vact === 'full') toggleFull();
     if (a.dataset.vact === 'dl') downloadFile(file);
     if (a.dataset.vact === 'edit') editDoc(file, $('.viewer-body', box), () => openViewer(p, opt));
@@ -1599,7 +1632,7 @@ async function openViewer(p, opt = {}) {
   if (opt.text != null) { body.innerHTML = `<div class="md-view">${md(opt.text)}</div>`; return; }
   // vérifier que le fichier est accessible avant d'afficher
   let r; try { r = await fetch(url, { method: kind === 'text' || kind === 'md' ? 'GET' : 'HEAD' }); } catch {}
-  if (!r || !r.ok) { $$('.viewer-head [data-vact]:not([data-vact="close"]), .viewer-head a', box).forEach(x => x.remove()); body.innerHTML = `<div class="viewer-msg">${ic('file')}<b>${hit?.outside ? 'Fichier protégé' : 'Ce fichier n’existe plus'}</b>${hit?.outside ? 'Il est dans un dossier privé du système (ou dépasse 200 Mo), Pilot ne l’ouvre pas.' : 'Il a été déplacé, renommé ou effacé. Demande à Claude de le remettre dans les Documents de la conversation.'}<button class="btn btn-primary" data-docreveal="${esc(ctx.key)}" style="margin-top:14px">${ic('folder')} Ouvrir le dossier de la conversation</button></div>`; return; }
+  if (!r || !r.ok) { $$('.viewer-head [data-vact]:not([data-vact="close"]), .viewer-head a', box).forEach(x => x.remove()); body.innerHTML = `<div class="viewer-msg">${ic('file')}<b>${hit?.outside ? 'Fichier protégé' : 'Ce fichier n’existe plus'}</b>${hit?.outside ? 'Il est dans un dossier privé du système, Pilot ne l’ouvre pas.' : 'Il a été déplacé, renommé ou effacé. Demande à Claude de le remettre dans les Documents de la conversation.'}<button class="btn btn-primary" data-docreveal="${esc(ctx.key)}" style="margin-top:14px">${ic('folder')} Ouvrir le dossier de la conversation</button></div>`; return; }
   // Les pages sont isolées par le serveur (en-tête « sandbox ») : elles ne peuvent pas toucher au tableau de bord.
   if (kind === 'page' || kind === 'pdf') body.innerHTML = `<iframe src="${url}" title="${esc(name)}"></iframe>`;
   else if (kind === 'image') body.innerHTML = `<img src="${url}" alt="${esc(name)}">`;
@@ -1783,7 +1816,7 @@ document.addEventListener('click', e => {
   const qk = e.target.closest('[data-quick]'); if (qk) { setQuick(qk.dataset.quick); return; }
   const qd = e.target.closest('[data-qdel]'); if (qd) { const l = S.live.get(S.current || 'draft'); l?.queue?.splice(+qd.dataset.qdel, 1); renderQueue(); return; }
   const pl = e.target.closest('[data-plan]'); if (pl) { openViewer('', { text: S.planTexts[+pl.dataset.plan] || '', name: 'Plan de Claude', sub: 'Proposé en mode plan' }); return; }
-  const vw = e.target.closest('[data-file]'); if (vw) { e.preventDefault(); openViewer(vw.dataset.file); return; }
+  const vw = e.target.closest('[data-file]'); if (vw) { e.preventDefault(); const from = vw.closest('#viewer')?.dataset.dir; openViewer(vw.dataset.file, from ? { from } : {}); return; }
   if (e.target.closest('[data-login]')) { api('/api/login', {}).then(() => toast('Une fenêtre s’ouvre : suis les étapes pour te reconnecter'), err => toast(err.message)); return; }
   const cp = e.target.closest('[data-copy]'); if (cp) { copy(cp.dataset.copy); return; }
   const pin = e.target.closest('[data-pin]'); if (pin) { e.stopPropagation(); togglePin(pin.dataset.pin); return; }

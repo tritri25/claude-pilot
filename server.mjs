@@ -337,7 +337,7 @@ function buildSessions() {
     if (c && c.prompts === 0 && !c.ctx && !d) continue; // vraiment vide
     seen.add(f.id);
     const s = merge(f.id, f, c, d);
-    for (const r of [s.cwd, c?.lastCwd]) if (rootOk(r)) roots.add(r); // fichiers visibles aussi dans le dernier dossier où Claude a travaillé
+    for (const r of [s.cwd, c?.lastCwd]) if (rootOk(r) && (r === s.cwd || !isPrivate(r))) roots.add(r); // fichiers visibles aussi dans le dernier dossier où Claude a travaillé
     out.push(s);
   }
   // tout juste lancée (ou arrêtée avant d'avoir été enregistrée) : visible quand même
@@ -547,10 +547,13 @@ function viewableRoots() {
   for (const r of [DOCS, PLANS, ...viewRoots, ...[...runs.values()].map(r => r.cwd).filter(rootOk)]) { try { out.push(fs.realpathSync(r)); } catch {} }
   return out;
 }
+// Dossiers et gros fichiers hors des conversations, ouverts par un clic : visibles jusqu'à l'arrêt de Pilot
+const opened = new Set();
 function canView(file) {
   let real; try { real = fs.realpathSync(path.resolve(file)); } catch { return null; }
   const low = x => IS_WIN ? x.toLowerCase() : x; // Windows : « c:\\ » et « C:\\ » sont le même disque
   if (viewableRoots().some(r => low(real) === low(r) || low(real).startsWith(low(r) + path.sep))) return real;
+  if ([...opened].some(o => real === o || (real.startsWith(o + path.sep) && copyable(real)))) return real;
   // CLAUDE.md global et fichiers mémoire de Claude Code (lecture seule)
   try { if (real === fs.realpathSync(path.join(HOME, '.claude', 'CLAUDE.md'))) return real; } catch {}
   try { const pr = fs.realpathSync(PROJECTS); if (real.startsWith(pr + path.sep) && real.includes(path.sep + 'memory' + path.sep) && real.endsWith('.md')) return real; } catch {}
@@ -562,12 +565,32 @@ function canView(file) {
 const DELIVERABLE = /\.(png|jpe?g|gif|webp|avif|svg|pdf|mp4|webm|mov|m4v|mp3|m4a|wav|ogg|docx?|xlsx?|pptx?|csv|txt|md|html?|zip)$/i;
 const isFile = f => { try { return fs.statSync(f).isFile(); } catch { return false; } };
 // Jamais de copie depuis un dossier caché ou système (clés, mots de passe, données d'autres apps)
-function copyable(real) {
-  if (!DELIVERABLE.test(real) && !TEXT_EXT.test(path.extname(real)) && !/\.(json|js|mjs|css)$/i.test(real)) return false;
+const copyable = real => (DELIVERABLE.test(real) || TEXT_EXT.test(path.extname(real)) || /\.(json|js|mjs|css)$/i.test(real)) && !isPrivate(real);
+const SYSTEM = /^(\/(private|etc|var|usr|bin|sbin|opt|dev|proc|sys|root|System|Library|Applications)(\/|$)|[A-Za-z]:\\(Windows|Program))/i;
+function isPrivate(real) {
   const tmps = [os.tmpdir(), ...(IS_WIN ? [] : ['/tmp'])].map(d => { try { return fs.realpathSync(d); } catch { return d; } });
   const tmp = tmps.find(d => real.startsWith(d + path.sep));
   const parts = (tmp ? real.slice(tmp.length) : real).split(path.sep);
-  return !parts.some(x => x.startsWith('.')) && (!!tmp || !parts.some(x => x === 'Library' || x === 'AppData'));
+  return parts.some(x => x.startsWith('.')) || (!tmp && (SYSTEM.test(real) || parts.some(x => x === 'Library' || x === 'AppData')));
+}
+// Dossier cité par Claude : ce qu'il contient d'affichable. show = à proposer sous la réponse (des médias, et pas un projet de code)
+function locateDir(dir, open) {
+  let real; try { real = fs.realpathSync(dir); if (!fs.statSync(real).isDirectory()) return null; } catch { return null; }
+  if (!rootOk(real) || (!canView(real) && isPrivate(real))) return null;
+  const files = []; let seen = 0, video = false, image = false;
+  const walk = (d, rel, depth) => {
+    for (const f of safeReaddir(d).sort((a, b) => a.localeCompare(b, 'fr', { numeric: true }))) {
+      if (f.startsWith('.') || f === 'node_modules' || files.length >= 300 || ++seen > 3000) continue;
+      const full = path.join(d, f), name = rel ? rel + '/' + f : f;
+      let st; try { st = fs.lstatSync(full); } catch { continue; }
+      if (st.isDirectory()) { if (depth < 3) walk(full, name, depth + 1); }
+      else if (st.isFile() && DELIVERABLE.test(f)) { files.push({ name, path: full, size: st.size }); if (/\.(mp4|webm|mov|m4v)$/i.test(f)) video = true; else if (!depth && /\.(png|jpe?g|gif|webp)$/i.test(f)) image = true; }
+    }
+  };
+  walk(real, '', 0);
+  if (open && !canView(real)) opened.add(real);
+  const code = ['.git', 'package.json'].some(f => fs.existsSync(path.join(real, f)));
+  return { path: real, dir: open ? files : [], show: (video || image) && !code && path.dirname(real) !== HOME };
 }
 function copyToDocs(src, key, max) {
   const real = fs.realpathSync(src), st = fs.statSync(real);
@@ -597,10 +620,11 @@ function locateFile(p, { key, cwd, copy = 0 }) {
   if (!DOC_KEY.test(String(key || ''))) key = '';
   const tries = pathVariants(p, cwd, key);
   for (const f of tries) { const real = isFile(f) && canView(f); if (real) return { path: real }; }
+  for (const f of tries) { const d = locateDir(f, !!copy); if (d) return d; }
   // déjà rangé dans les Documents sous le même nom ?
   const same = x => path.basename(x).normalize('NFC').toLowerCase(), names = new Set(tries.map(same));
   const doc = key && listDocs(key).find(d => names.has(same(d.path)));
-  if (copy && key) for (const f of tries) if (isFile(f)) { try { const dest = copyToDocs(f, key, copy); if (dest) return { path: dest, copied: true }; } catch (e) { log('copie impossible', e.message); } }
+  if (copy && key) for (const f of tries) if (isFile(f)) { try { const dest = copyToDocs(f, key, copy); if (dest) return { path: dest, copied: true }; const real = fs.realpathSync(f); if (copyable(real)) { opened.add(real); return { path: real }; } } catch (e) { log('copie impossible', e.message); } }
   return doc ? { path: doc.path } : { missing: true, outside: tries.some(isFile) };
 }
 // Fichiers cités dans une réponse : liens, `code` et chemins complets
