@@ -135,7 +135,7 @@ function cleanEnv() {
 }
 
 // ---------- index des sessions ----------
-const SCAN_VERSION = 4; // à incrémenter si la lecture des transcripts change
+const SCAN_VERSION = 5; // à incrémenter si la lecture des transcripts change
 let cache = readJSON(CACHE_FILE, {}); // filePath -> { mtimeMs, size, stats }
 let scan = { running: false, done: 0, total: 0 };
 let desktopById = new Map();
@@ -214,6 +214,9 @@ async function scanTranscript(file) {
     prompts: 0, cost: null, modelUsage: null, linesAdded: 0, linesRemoved: 0, durationMs: 0,
     ctx: 0, lastModel: '', tokens: { in: 0, out: 0, cacheRead: 0, cacheWrite: 0 }, models: {}, compactions: 0,
   };
+  // Le dossier de la conversation est celui où elle a été lancée (il donne son nom au dossier du transcript), pas ceux où Claude est passé en travaillant (cd /tmp/…)
+  const dir = path.basename(path.dirname(file)).slice(0, 200);
+  const setCwd = c => { s.lastCwd = c; if (!s.cwd || c.replace(/[^a-zA-Z0-9]/g, '-').slice(0, 200) === dir) s.cwd = c; };
   const rl = readline.createInterface({ input: fs.createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
   for await (const line of rl) {
     if (!line) continue;
@@ -231,9 +234,9 @@ async function scanTranscript(file) {
         s.models[model] = (s.models[model] || 0) + 1;
       }
       const ts = lastMatch(line, /"timestamp":"([^"]+)"/g); if (ts) { s.lastTs = ts; if (!s.firstTs) s.firstTs = ts; }
-      const c = RX.cwd.exec(line); if (c) s.cwd = unescapeJson(c[1]);
+      const c = RX.cwd.exec(line); if (c) setCwd(unescapeJson(c[1]));
     } else if (t === 'user') {
-      const c = RX.cwd.exec(line); if (c) s.cwd = unescapeJson(c[1]);
+      const c = RX.cwd.exec(line); if (c) setCwd(unescapeJson(c[1]));
       const ts = lastMatch(line, /"timestamp":"([^"]+)"/g); if (ts) { s.lastTs = ts; if (!s.firstTs) s.firstTs = ts; }
       if (line.includes('"isSidechain":true') || line.includes('"tool_result"') || line.includes('"isMeta":true')) continue;
       if (line.includes('"isCompactSummary":true')) { s.compactions++; continue; }
@@ -334,7 +337,7 @@ function buildSessions() {
     if (c && c.prompts === 0 && !c.ctx && !d) continue; // vraiment vide
     seen.add(f.id);
     const s = merge(f.id, f, c, d);
-    if (rootOk(s.cwd)) roots.add(s.cwd);
+    for (const r of [s.cwd, c?.lastCwd]) if (rootOk(r)) roots.add(r); // fichiers visibles aussi dans le dernier dossier où Claude a travaillé
     out.push(s);
   }
   // tout juste lancée (ou arrêtée avant d'avoir été enregistrée) : visible quand même

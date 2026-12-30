@@ -16,6 +16,7 @@ Tableau de bord local pour piloter Claude Code sans gaspiller son quota. Interfa
 - `public/` : front en JavaScript « vanilla » (`app.js`, `styles.css`, `index.html`).
 - `scripts/build.mjs` (app Mac `.app` + lanceur Windows) et `scripts/release.mjs`.
 - Données : `PILOT_DATA`, sinon `data/` s'il existe, sinon `~/Library/Application Support/Claude Pilot` (Windows : `%APPDATA%\Claude Pilot`).
+- Dossier d’une conversation : celui où elle a été lancée (`setCwd` dans `scanTranscript`), jamais le dernier où Claude est passé (`cd /tmp/…`, souvent supprimé ensuite) ; la reprise n’est possible que depuis le premier.
 - Claude Code : le binaire fourni par l'app Claude (`~/Library/Application Support/Claude/claude-code/<version>/…`), recherché à chaque lancement car l'app Claude efface les anciennes versions.
 
 ## Fonctionnalités clés
