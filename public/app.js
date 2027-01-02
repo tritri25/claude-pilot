@@ -181,7 +181,7 @@ function md(src) {
     out.push(`<p>${inline(line)}</p>`);
   }
   flushList(); flushTable();
-  return out.join('\n').replace(/\u0000(\d+)\u0000/g, (_, i) => `<pre><code>${esc(blocks[i])}</code></pre>`);
+  return out.join('\n').replace(/\u0000(\d+)\u0000/g, (_, i) => `<pre class="snippet"><button class="copy" data-copy="${esc(blocks[i])}">Copier</button><code>${esc(blocks[i])}</code></pre>`);
 }
 
 // ================== Données ==================
