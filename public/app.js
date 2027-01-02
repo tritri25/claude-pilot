@@ -146,7 +146,10 @@ function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.re
 async function copy(text) { await navigator.clipboard.writeText(text); toast('Copié ✓'); }
 
 // Markdown minimal et sûr (on échappe d'abord)
+// Les « > » en début de ligne (citations) : jamais affichés ni copiés, sauf dans du code
+const noQuote = t => String(t ?? '').split(/(```[\s\S]*?(?:```|$))/).map((x, i) => i % 2 ? x : x.replace(/^[ \t]*(?:>[ \t]?)+/gm, '')).join('');
 function md(src) {
+  src = noQuote(src);
   const blocks = [];
   let s = String(src || '').replace(/```(\w*)\n?([\s\S]*?)```/g, (_, l, code) => { blocks.push(code.replace(/\n$/, '')); return `\u0000${blocks.length - 1}\u0000`; });
   s = esc(s);
@@ -935,7 +938,7 @@ function msgHTML(m) {
       : `<button class="file-chip" data-file="${esc(f)}"><span class="doc-ic">${ic('file')}<small>${esc(extOf(f).slice(0, 4).toUpperCase())}</small></span><span>${esc(f.split(/[\\/]/).pop())}</span></button>`).join('')}</div>` : '';
     return `<div class="msg user">${box}${text.trim() ? `<div class="bubble">${esc(text)}</div>${m.wait ? '<div class="msg-wait">Ajouté : Claude le lit à sa prochaine étape</div>' : copyBtn(text)}` : ''}</div>`;
   }
-  if (m.role === 'assistant') return `<div class="msg assistant"><div class="bubble">${m.streaming ? md(m.text) : mdOnce(m)}</div>${m.streaming ? '' : citedHTML(m.text) + copyBtn(m.text)}</div>`;
+  if (m.role === 'assistant') return `<div class="msg assistant"><div class="bubble">${m.streaming ? md(m.text) : mdOnce(m)}</div>${m.streaming ? '' : citedHTML(m.text) + copyBtn(noQuote(m.text))}</div>`;
   if (m.role === 'marker') return `<div class="msg marker"><span>${esc(m.text)}</span></div>`;
   if (m.role === 'error') return `<div class="msg error"><div class="bubble">${esc(m.text)}${m.login ? '<br><button class="btn btn-sm btn-primary" data-login style="margin-top:10px">Reconnecter Claude</button>' : ''}</div></div>`;
   if (m.role === 'result') return `<div class="msg result">${esc(m.text)}</div>`;
